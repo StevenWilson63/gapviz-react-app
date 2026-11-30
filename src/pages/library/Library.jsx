@@ -180,6 +180,18 @@ export default function Library() {
     }
   }, []);
 
+  const scrollToTopImmediate = useCallback(() => {
+    requestAnimationFrame(() => {
+      if (screenRef.current) {
+        screenRef.current.scrollTop = 0;
+      }
+      if (typeof window !== "undefined") {
+        window.scrollTo({ top: 0, behavior: "auto" });
+      }
+      updateBackToTopVisibility();
+    });
+  }, [updateBackToTopVisibility]);
+
   const restorePosition = useCallback(
     (type, targetId, fallbackScroll) => {
       requestAnimationFrame(() => {
@@ -208,13 +220,17 @@ export default function Library() {
 
   useEffect(() => {
     if (!pendingRestoreRef.current) return;
-    const { type, id, fallbackScroll } = pendingRestoreRef.current;
+    const { type, id, fallbackScroll, toTop } = pendingRestoreRef.current;
     if (type === "playlist" && selectedPlaylist) return;
     if (type === "album" && selectedAlbum) return;
 
     pendingRestoreRef.current = null;
-    restorePosition(type, id, fallbackScroll);
-  }, [selectedPlaylist, selectedAlbum, restorePosition]);
+    if (toTop) {
+      scrollToTopImmediate();
+    } else {
+      restorePosition(type, id, fallbackScroll);
+    }
+  }, [selectedPlaylist, selectedAlbum, restorePosition, scrollToTopImmediate]);
 
   const loadFromVault = useCallback(async () => {
     const [playlists, tracks, trackCounts] = await Promise.all([
@@ -433,14 +449,19 @@ export default function Library() {
     await loadFromVault();
   };
 
-  const handleSelectPlaylist = async (playlist) => {
+  const handleSelectPlaylist = async (playlist, options = {}) => {
     const currentScroll = captureCurrentScroll();
     lastPlaylistScrollRef.current = {
       id: playlist.id,
       ...currentScroll
     };
 
-    setSelectedPlaylist({ ...playlist, tracks: [], loaded: false });
+    setSelectedPlaylist({
+      ...playlist,
+      tracks: [],
+      loaded: false,
+      openedFromSpotlight: !!options.fromSpotlight
+    });
     setIsAddingTrack(false);
     setPlaylistInternalSort("download");
     setSelectedTrackKeysToAdd(new Set());
@@ -462,11 +483,13 @@ export default function Library() {
     setSelectedPlaylist((prev) => (prev && prev.id === playlist.id ? { ...prev, tracks, loaded: true } : prev));
   };
 
-  const handleBackToPlaylists = () => {
+  const handleBackToPlaylists = (forceTop = false) => {
+    const shouldScrollToTop = forceTop || !!selectedPlaylist?.openedFromSpotlight;
     pendingRestoreRef.current = {
       type: "playlist",
       id: lastPlaylistScrollRef.current.id,
-      fallbackScroll: lastPlaylistScrollRef.current
+      fallbackScroll: lastPlaylistScrollRef.current,
+      toTop: shouldScrollToTop
     };
     setSelectedPlaylist(null);
   };
@@ -527,7 +550,6 @@ export default function Library() {
       ? libraryData.playlists.find((p) => p.name.trim().toLowerCase() === activeQueueName) || null
       : null;
 
-  // Filter & Sort Logic (Keeps user-chosen sort order intact)
   const activePlaylists = libraryData.playlists.filter((p) => !p.isArchived);
   const archivedPlaylists = libraryData.playlists.filter((p) => p.isArchived);
 
@@ -687,11 +709,11 @@ export default function Library() {
         const isSpotlightOpen = selectedPlaylist?.id === playingNowPlaylist.id;
         const handleToggleSpotlight = () => {
           if (isSpotlightOpen) {
-            handleBackToPlaylists();
+            handleBackToPlaylists(true);
           } else {
             setActiveTab("playlists");
             setSelectedAlbum(null);
-            handleSelectPlaylist(playingNowPlaylist);
+            handleSelectPlaylist(playingNowPlaylist, { fromSpotlight: true });
           }
         };
 
@@ -857,7 +879,7 @@ export default function Library() {
         {activeTab === "playlists" && selectedPlaylist && (
           <div className="playlist-detail-view">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "20px", flexWrap: "wrap", gap: "12px" }}>
-              <button className="back-btn" onClick={handleBackToPlaylists} style={smallButtonStyle}>
+              <button className="back-btn" onClick={() => handleBackToPlaylists()} style={smallButtonStyle}>
                 <i className="fa-solid fa-arrow-left"></i> Back to Playlists
               </button>
 

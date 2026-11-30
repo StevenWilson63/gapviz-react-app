@@ -14,6 +14,8 @@ import {
 } from "../services/musicApi";
 
 const LAST_PLAYBACK_STORAGE_KEY = "gapviz_last_playback_state_v1";
+const LAST_VOLUME_STORAGE_KEY = "gapviz_last_volume_v1";
+const DEFAULT_VOLUME = 0.8;
 
 const DEFAULT_TRACK = {
   id: "default-dreams",
@@ -42,6 +44,29 @@ const DEFAULT_QUEUE_META = {
     { id: 5, title: "Sultans of Swing", artist: "Dire Straits", album: "Dire Straits", status: "upcoming" },
     { id: 6, title: "Comfortably Numb", artist: "Pink Floyd", album: "The Wall", status: "upcoming" }
   ]
+};
+
+const loadSavedVolume = () => {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return DEFAULT_VOLUME;
+    const raw = window.localStorage.getItem(LAST_VOLUME_STORAGE_KEY);
+    if (raw === null || raw === "") return DEFAULT_VOLUME;
+    const parsed = Number(raw);
+    if (Number.isNaN(parsed)) return DEFAULT_VOLUME;
+    return Math.max(0, Math.min(1, parsed));
+  } catch {
+    return DEFAULT_VOLUME;
+  }
+};
+
+const persistVolume = (nextVolume) => {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return;
+    const clamped = Math.max(0, Math.min(1, Number(nextVolume)));
+    window.localStorage.setItem(LAST_VOLUME_STORAGE_KEY, String(clamped));
+  } catch {
+    // Ignore storage quota/privacy errors
+  }
 };
 
 const resolveSpotifyUri = (track) => {
@@ -176,11 +201,13 @@ export function PlayerProvider({ children }) {
     };
   }
 
+  const initialVolumeRef = useRef(loadSavedVolume());
+
   const [currentTrack, setCurrentTrack] = useState(initialStateRef.current.currentTrack);
   const [isPlaying, setIsPlaying] = useState(false);
   const [positionMs, setPositionMs] = useState(0);
   const [durationMs, setDurationMs] = useState(initialStateRef.current.durationMs);
-  const [volume, setVolumeState] = useState(0.8);
+  const [volume, setVolumeState] = useState(initialVolumeRef.current);
   const [isShuffled, setIsShuffled] = useState(false);
   const [repeatMode, setRepeatMode] = useState("off"); // 'off' | 'context' | 'track'
   const [queueMeta, setQueueMeta] = useState(initialStateRef.current.queueMeta);
@@ -272,7 +299,10 @@ export function PlayerProvider({ children }) {
 
     (async () => {
       try {
-        const player = await createSpotifySdkPlayer({ name: "Gapviz Web Player", volume });
+        const player = await createSpotifySdkPlayer({
+          name: "Gapviz Web Player",
+          volume: initialVolumeRef.current
+        });
         if (cancelled) {
           player.disconnect();
           return;
@@ -288,6 +318,7 @@ export function PlayerProvider({ children }) {
           setSpotifyPlayerReady(true);
           setPlaybackError(null);
           try {
+            await player.setVolume(initialVolumeRef.current);
             await transferSpotifyPlayback(device_id, false);
           } catch (e) {
             // Safe to ignore until playback starts
@@ -328,7 +359,6 @@ export function PlayerProvider({ children }) {
             setCurrentTrack((prev) => ({ ...prev, artworkUrl: sdkArt }));
           }
 
-          // Detect natural track completion when SDK switches URI after active playback
           if (
             prevSdkUri &&
             sdkTrackUri &&
@@ -346,7 +376,6 @@ export function PlayerProvider({ children }) {
             lastSdkTrackUriRef.current = sdkTrackUri;
           }
 
-          // Detect end-of-track pause near duration boundary (including after scrubbing near end)
           const effectiveDur = sdkDur || durationMsRef.current;
           const nearEnd =
             effectiveDur > 0 &&
@@ -577,7 +606,9 @@ export function PlayerProvider({ children }) {
 
   const setVolume = useCallback(async (nextVolume) => {
     const clamped = Math.max(0, Math.min(1, Number(nextVolume)));
+    initialVolumeRef.current = clamped;
     setVolumeState(clamped);
+    persistVolume(clamped);
     try {
       if (sdkPlayerRef.current?.setVolume) {
         await sdkPlayerRef.current.setVolume(clamped);
@@ -726,7 +757,6 @@ export function PlayerProvider({ children }) {
     }
   }, [selectQueueIndex, executeSpotifyTrackPlay]);
 
-  // Live progress tick + automatic end-of-track advance/repeat within 1.5s of end
   useEffect(() => {
     if (!isPlaying) return undefined;
     const interval = setInterval(() => {
