@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useRef } from "react";
 import { usePlayer } from "../../context/PlayerContext";
+import { fetchTrackCommentary } from "../../services/commentaryService";
 import "./SoundBooth.css";
 
 const formatTime = (ms) => {
@@ -26,7 +27,7 @@ function CanvasTeleprompter({ text, fontSize, lineHeightRatio = 1.5 }) {
     const containerWidth = container.clientWidth || 300;
     const dpr = window.devicePixelRatio || 1;
 
-    const words = text.split(" ");
+    const words = String(text || "").split(" ");
     let lines = [];
     let currentLine = "";
 
@@ -71,26 +72,6 @@ function CanvasTeleprompter({ text, fontSize, lineHeightRatio = 1.5 }) {
   );
 }
 
-const getCommentaryText = (track) => {
-  if (!track) return "";
-  if (track.narrative) return track.narrative;
-  if (track.commentary) return track.commentary;
-
-  const titleLower = (track.title || "").toLowerCase();
-  const artistLower = (track.artist || "").toLowerCase();
-
-  if (titleLower === "dreams" && artistLower.includes("fleetwood mac")) {
-    return "\"Rumours was recorded under intense emotional turmoil in Sausalito, California. Stevie Nicks wrote 'Dreams' in just 10 minutes sitting on a bed in Sly Stone’s studio room...\"";
-  }
-
-  const albumNote =
-    track.album && track.album !== "Master Vault"
-      ? ` from ${track.album}`
-      : "";
-
-  return `"Spinning '${track.title}' by ${track.artist}${albumNote}. Cueing up liner notes, credits, and DJ story context for this track in SoundBooth."`;
-};
-
 export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
   const {
     currentTrack,
@@ -112,6 +93,11 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
   } = usePlayer();
 
   const [commentaryFontSize, setCommentaryFontSize] = useState(15);
+  const [commentaryState, setCommentaryState] = useState({
+    text: "Cueing up liner notes and track context...",
+    source: "MusicBrainz",
+    loading: false
+  });
   const [isQueueOpen, setIsQueueOpen] = useState(false);
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [scrubMs, setScrubMs] = useState(0);
@@ -123,7 +109,41 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     }
   }, [volume]);
 
-  const currentScriptText = getCommentaryText(currentTrack);
+  useEffect(() => {
+    if (!isOpen || !currentTrack) return undefined;
+
+    const controller = new AbortController();
+    setCommentaryState((prev) => ({
+      ...prev,
+      loading: true
+    }));
+
+    fetchTrackCommentary(currentTrack, {
+      persona: "curator",
+      signal: controller.signal
+    })
+      .then((result) => {
+        setCommentaryState({
+          text: result.text,
+          source: result.source || "MusicBrainz",
+          loading: false
+        });
+      })
+      .catch((err) => {
+        if (err?.name === "AbortError") return;
+        const albumNote =
+          currentTrack.album && currentTrack.album !== "Master Vault"
+            ? ` from ${currentTrack.album}`
+            : "";
+        setCommentaryState({
+          text: `"Spinning '${currentTrack.title}' by ${currentTrack.artist}${albumNote}. Cueing up liner notes and DJ story context for this track in SoundBooth."`,
+          source: "MusicBrainz",
+          loading: false
+        });
+      });
+
+    return () => controller.abort();
+  }, [isOpen, currentTrack]);
 
   if (!isOpen) return null;
 
@@ -376,12 +396,12 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         </div>
 
         {/* HTML5 Canvas Teleprompter (No DOM Text Nodes) */}
-        <CanvasTeleprompter text={currentScriptText} fontSize={commentaryFontSize} />
+        <CanvasTeleprompter text={commentaryState.text} fontSize={commentaryFontSize} />
 
         {/* Attribution Pill Box (Clean Source Name) */}
         <div className="commentary-attribution-wrapper">
           <span className="commentary-attribution-pill">
-            MusicBrainz
+            {commentaryState.loading ? "Looking up notes..." : commentaryState.source}
           </span>
         </div>
       </div>
