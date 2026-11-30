@@ -1,6 +1,6 @@
-// src/pages/soundbooth/SoundBooth.jsx
+// SoundBooth.jsx
 
-import React, { useState, useEffect, useCallback, useRef } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import { usePlayer } from "../../context/PlayerContext";
 import { fetchTrackCommentary, getActiveDjPersona } from "../../services/commentaryService";
 import { voiceService } from "../../services/voiceService";
@@ -8,110 +8,80 @@ import "./SoundBooth.css";
 
 const formatTime = (ms) => {
   if (!ms || ms < 0) return "0:00";
-  const totalSeconds = Math.floor(ms / 1000);
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  return `${minutes}:${seconds < 10 ? "0" : ""}${seconds}`;
+  const totalSec = Math.floor(ms / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = String(totalSec % 60).padStart(2, "0");
+  return `${mins}:${secs}`;
 };
 
-function CanvasTeleprompter({ text, isPlaying }) {
+// HTML5 Canvas Text Renderer Component for Script Anti-Copy Security
+function CanvasTeleprompter({ text, fontSize, lineHeightRatio = 1.5 }) {
   const canvasRef = useRef(null);
-  const scrollOffsetRef = useRef(0);
-
-  useEffect(() => {
-    scrollOffsetRef.current = 0;
-  }, [text]);
+  const containerRef = useRef(null);
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    const container = containerRef.current;
+    if (!canvas || !container) return;
+
     const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+    const containerWidth = container.clientWidth || 300;
+    const dpr = window.devicePixelRatio || 1;
 
-    let animationFrameId;
-    let lastTime = performance.now();
+    const words = String(text || "").split(" ");
+    let lines = [];
+    let currentLine = "";
 
-    const draw = (now) => {
-      const dt = (now - lastTime) / 1000;
-      lastTime = now;
+    ctx.font = `${fontSize}px Arial, sans-serif`;
 
-      const dpr = window.devicePixelRatio || 1;
-      const rect = canvas.getBoundingClientRect();
-      const width = rect.width || 600;
-      const height = rect.height || 130;
-
-      if (canvas.width !== Math.floor(width * dpr) || canvas.height !== Math.floor(height * dpr)) {
-        canvas.width = Math.floor(width * dpr);
-        canvas.height = Math.floor(height * dpr);
+    for (let i = 0; i < words.length; i++) {
+      const testLine = currentLine ? `${currentLine} ${words[i]}` : words[i];
+      const metrics = ctx.measureText(testLine);
+      if (metrics.width > containerWidth - 10 && i > 0) {
+        lines.push(currentLine);
+        currentLine = words[i];
+      } else {
+        currentLine = testLine;
       }
+    }
+    lines.push(currentLine);
 
-      ctx.save();
-      ctx.scale(dpr, dpr);
-      ctx.clearRect(0, 0, width, height);
+    const calculatedLineHeight = fontSize * lineHeightRatio;
+    const canvasHeight = Math.max(lines.length * calculatedLineHeight + 10, 60);
 
-      const fontSize = width < 480 ? 18 : 22;
-      const lineHeight = fontSize * 1.45;
-      ctx.font = `600 ${fontSize}px system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
-      ctx.fillStyle = "#ffffff";
-      ctx.textAlign = "left";
-      ctx.textBaseline = "top";
+    canvas.width = containerWidth * dpr;
+    canvas.height = canvasHeight * dpr;
+    canvas.style.width = `${containerWidth}px`;
+    canvas.style.height = `${canvasHeight}px`;
 
-      const paddingX = 16;
-      const maxWidth = Math.max(120, width - paddingX * 2);
-      const words = (text || "").split(" ");
-      const lines = [];
-      let currentLine = "";
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, containerWidth, canvasHeight);
 
-      for (let i = 0; i < words.length; i++) {
-        const testLine = currentLine ? `${currentLine} ${words[i]}` : words[i];
-        const metrics = ctx.measureText(testLine);
-        if (metrics.width > maxWidth && currentLine) {
-          lines.push(currentLine);
-          currentLine = words[i];
-        } else {
-          currentLine = testLine;
-        }
-      }
-      if (currentLine) lines.push(currentLine);
+    ctx.font = `${fontSize}px Arial, sans-serif`;
+    ctx.fillStyle = "#d4d4d4";
+    ctx.textBaseline = "top";
 
-      const totalTextHeight = lines.length * lineHeight;
-      const maxScroll = Math.max(0, totalTextHeight - height + 16);
-
-      if (isPlaying && maxScroll > 0) {
-        scrollOffsetRef.current += 18 * dt;
-        if (scrollOffsetRef.current > maxScroll + 24) {
-          scrollOffsetRef.current = 0;
-        }
-      }
-
-      const startY = maxScroll > 0 ? 10 - scrollOffsetRef.current : Math.max(10, (height - totalTextHeight) / 2);
-
-      lines.forEach((line, idx) => {
-        ctx.fillText(line, paddingX, startY + idx * lineHeight);
-      });
-
-      ctx.restore();
-      animationFrameId = requestAnimationFrame(draw);
-    };
-
-    animationFrameId = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(animationFrameId);
-  }, [text, isPlaying]);
+    lines.forEach((line, index) => {
+      ctx.fillText(line, 0, index * calculatedLineHeight);
+    });
+  }, [text, fontSize, lineHeightRatio]);
 
   return (
-    <div className="teleprompter-canvas-wrap">
-      <canvas ref={canvasRef} className="teleprompter-canvas" />
+    <div ref={containerRef} className="canvas-teleprompter-container">
+      <canvas ref={canvasRef} className="soundbooth-canvas-text" />
     </div>
   );
 }
 
-export default function SoundBooth({ onNavigate }) {
+export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
   const {
     currentTrack,
     isPlaying,
     positionMs,
     durationMs,
     volume,
+    setVolume,
+    seekToMs,
     isShuffled,
     repeatMode,
     toggleShuffle,
@@ -119,22 +89,22 @@ export default function SoundBooth({ onNavigate }) {
     togglePlay,
     playNext,
     playPrevious,
-    seekToMs,
-    setVolume,
     selectQueueIndex,
-    queueMeta,
-    spotifyPlayerReady,
-    playbackError
+    queueMeta
   } = usePlayer();
 
-  const [isSeeking, setIsSeeking] = useState(false);
-  const [seekPreviewMs, setSeekPreviewMs] = useState(0);
+  const activePersona = getActiveDjPersona();
+  const [assistantQuestion, setAssistantQuestion] = useState("");
+  const [activeQuestion, setActiveQuestion] = useState("");
+  const [commentaryFontSize, setCommentaryFontSize] = useState(15);
+  const [commentaryState, setCommentaryState] = useState({
+    text: "Cueing up liner notes and track context...",
+    source: "MusicBrainz",
+    loading: false
+  });
   const [isQueueOpen, setIsQueueOpen] = useState(false);
-
-  const [commentaryText, setCommentaryText] = useState("");
-  const [commentarySource, setCommentarySource] = useState("SoundBooth");
-  const [isLoadingCommentary, setIsLoadingCommentary] = useState(false);
-
+  const [isScrubbing, setIsScrubbing] = useState(false);
+  const [scrubMs, setScrubMs] = useState(0);
   const [isDjSpeaking, setIsDjSpeaking] = useState(false);
   const [autoSpeakEnabled, setAutoSpeakEnabled] = useState(() => {
     try {
@@ -143,13 +113,8 @@ export default function SoundBooth({ onNavigate }) {
       return false;
     }
   });
+  const lastVolumeRef = useRef(volume > 0 ? volume : 0.8);
   const lastAutoSpokenKeyRef = useRef("");
-
-  const activePersona = getActiveDjPersona();
-  const displayPosMs = isSeeking ? seekPreviewMs : positionMs;
-  const effectiveDurationMs = durationMs > 0 ? durationMs : 240000;
-  const progressPercent = Math.min(100, Math.max(0, (displayPosMs / effectiveDurationMs) * 100));
-  const volumePercent = Math.round((volume ?? 0.8) * 100);
 
   useEffect(() => {
     const unsubscribe = voiceService.subscribe((speaking) => {
@@ -162,50 +127,73 @@ export default function SoundBooth({ onNavigate }) {
   }, []);
 
   useEffect(() => {
-    if (!currentTrack) return;
+    if (volume > 0) {
+      lastVolumeRef.current = volume;
+    }
+  }, [volume]);
+
+  useEffect(() => {
+    setActiveQuestion("");
+    setAssistantQuestion("");
+  }, [currentTrack?.trackKey, currentTrack?.id, currentTrack?.title]);
+
+  useEffect(() => {
+    if (!isOpen || !currentTrack) return undefined;
+
     const controller = new AbortController();
-    setIsLoadingCommentary(true);
+    setCommentaryState((prev) => ({
+      ...prev,
+      loading: true
+    }));
 
     fetchTrackCommentary(currentTrack, {
       persona: activePersona.id,
+      question: activeQuestion,
       signal: controller.signal
     })
-      .then((res) => {
-        if (controller.signal.aborted) return;
-        setCommentaryText(res?.text || "");
-        setCommentarySource(res?.source || "SoundBooth");
-        setIsLoadingCommentary(false);
+      .then((result) => {
+        setCommentaryState({
+          text: result.text,
+          source: result.source || "MusicBrainz",
+          loading: false
+        });
       })
       .catch((err) => {
         if (err?.name === "AbortError") return;
-        setCommentaryText(`Spinning "${currentTrack.title}" by ${currentTrack.artist}.`);
-        setCommentarySource("SoundBooth");
-        setIsLoadingCommentary(false);
+        const albumNote =
+          currentTrack.album && currentTrack.album !== "Master Vault"
+            ? ` from ${currentTrack.album}`
+            : "";
+        setCommentaryState({
+          text: `"Spinning '${currentTrack.title}' by ${currentTrack.artist}${albumNote}. Cueing up liner notes and DJ story context for this track in SoundBooth."`,
+          source: "MusicBrainz",
+          loading: false
+        });
       });
 
     return () => controller.abort();
-  }, [currentTrack, activePersona.id]);
+  }, [isOpen, currentTrack, activePersona.id, activeQuestion]);
 
   const handleToggleSpeak = useCallback(async () => {
     if (isDjSpeaking) {
       voiceService.stop();
       return;
     }
-    if (!commentaryText) return;
+    if (!commentaryState.text) return;
 
     const wasPlaying = isPlaying;
     if (wasPlaying) {
       await togglePlay();
     }
 
-    await voiceService.speakCommentary(commentaryText, {
+    await voiceService.speakCommentary(commentaryState.text, {
       persona: activePersona.id
     });
 
     if (wasPlaying) {
       await togglePlay();
     }
-  }, [isDjSpeaking, commentaryText, isPlaying, togglePlay, activePersona.id]);
+  }, [isDjSpeaking, commentaryState.text, isPlaying, togglePlay, activePersona.id]);
 
   const handleToggleAutoSpeak = () => {
     setAutoSpeakEnabled((prev) => {
@@ -221,8 +209,8 @@ export default function SoundBooth({ onNavigate }) {
   };
 
   useEffect(() => {
-    if (!autoSpeakEnabled || isLoadingCommentary || !commentaryText) return;
-    const speakKey = `${currentTrack?.trackKey || currentTrack?.id || ""}::${commentaryText}`;
+    if (!isOpen || !autoSpeakEnabled || commentaryState.loading || !commentaryState.text) return;
+    const speakKey = `${currentTrack?.trackKey || currentTrack?.id || ""}::${commentaryState.text}`;
     if (lastAutoSpokenKeyRef.current === speakKey) return;
     lastAutoSpokenKeyRef.current = speakKey;
 
@@ -231,274 +219,439 @@ export default function SoundBooth({ onNavigate }) {
       if (wasPlaying) {
         await togglePlay();
       }
-      await voiceService.speakCommentary(commentaryText, {
+      await voiceService.speakCommentary(commentaryState.text, {
         persona: activePersona.id
       });
       if (wasPlaying) {
         await togglePlay();
       }
     })();
-  }, [autoSpeakEnabled, isLoadingCommentary, commentaryText, currentTrack, isPlaying, togglePlay, activePersona.id]);
+  }, [isOpen, autoSpeakEnabled, commentaryState.loading, commentaryState.text, currentTrack, isPlaying, togglePlay, activePersona.id]);
 
-  const handleScrubChange = (e) => {
-    const pct = Number(e.target.value);
-    const nextMs = Math.round((pct / 100) * effectiveDurationMs);
-    setIsSeeking(true);
-    setSeekPreviewMs(nextMs);
+  if (!isOpen) return null;
+
+  const increaseText = () => {
+    setCommentaryFontSize((prev) => Math.min(prev + 2, 22));
   };
 
-  const handleScrubCommit = (e) => {
-    const pct = Number(e.target.value);
-    const nextMs = Math.round((pct / 100) * effectiveDurationMs);
-    setIsSeeking(false);
-    seekToMs(nextMs);
+  const decreaseText = () => {
+    setCommentaryFontSize((prev) => Math.max(prev - 2, 13));
+  };
+
+  const handleContextMenu = (e) => {
+    e.preventDefault();
+  };
+
+  const handleAskSubmit = (e) => {
+    e.preventDefault();
+    const trimmed = assistantQuestion.trim();
+    if (!trimmed) return;
+    setActiveQuestion(trimmed);
+  };
+
+  const handleResetToStory = () => {
+    setActiveQuestion("");
+    setAssistantQuestion("");
+  };
+
+  const effectiveDuration = durationMs > 0 ? durationMs : 257000;
+  const activePositionMs = isScrubbing ? scrubMs : positionMs;
+  const progressPercent = Math.min(100, Math.max(0, (activePositionMs / effectiveDuration) * 100));
+
+  const handleScrubChange = (e) => {
+    setIsScrubbing(true);
+    setScrubMs(Number(e.target.value));
+  };
+
+  const commitScrub = (e) => {
+    const nextVal = Number(e.target.value);
+    setIsScrubbing(false);
+    seekToMs(nextVal);
   };
 
   const handleVolumeChange = (e) => {
     const nextVol = Number(e.target.value) / 100;
+    if (nextVol > 0) {
+      lastVolumeRef.current = nextVol;
+    }
     setVolume(nextVol);
   };
 
-  const handleSelectQueueTrack = (idx) => {
-    selectQueueIndex(idx);
-    setIsQueueOpen(false);
+  const handleToggleMute = () => {
+    if (volume > 0) {
+      lastVolumeRef.current = volume;
+      setVolume(0);
+    } else {
+      const restoreVol = lastVolumeRef.current > 0 ? lastVolumeRef.current : 0.8;
+      setVolume(restoreVol);
+    }
   };
 
-  const queueTracks = queueMeta?.tracks || [];
-  const activeQueueIndex = queueTracks.findIndex((t) => t.status === "current");
-
-  const getRepeatIconClass = () => {
-    if (repeatMode === "track") return "fa-solid fa-repeat";
-    return "fa-solid fa-repeat";
-  };
-
-  const displayedCommentary = isLoadingCommentary
-    ? `Loading ${activePersona.label} commentary for "${currentTrack?.title || "track"}"...`
-    : commentaryText;
+  const volumePercent = Math.round(volume * 100);
+  const repeatTitle =
+    repeatMode === "track"
+      ? "Repeat: Current Track"
+      : repeatMode === "context"
+      ? "Repeat: Queue / Playlist"
+      : "Repeat: Off";
 
   return (
-    <div className="soundbooth-screen">
-      <div className="soundbooth-top-bar">
-        <button
-          className="soundbooth-back-btn"
-          onClick={() => onNavigate && onNavigate("library")}
-        >
-          <i className="fa-solid fa-arrow-left"></i> Back to Library
+    <div className="soundbooth-overlay">
+      {/* Top Header Deck */}
+      <header className="soundbooth-header">
+        <button className="soundbooth-icon-btn" onClick={onClose} title="Minimize Player">
+          <i className="fa-solid fa-chevron-down"></i>
         </button>
 
-        <div className="soundbooth-queue-context">
-          <span className="queue-context-label">PLAYING FROM</span>
-          <span className="queue-context-name">{queueMeta?.name || "Library Queue"}</span>
-          <div className="queue-platform-pills">
-            {(queueMeta?.platforms || []).map((p, idx) => (
-              <span key={idx} className="queue-platform-pill" title={p.name}>
-                {p.icon} {p.name}
-              </span>
+        <span className="soundbooth-header-title">SoundBooth Player</span>
+
+        <button className="soundbooth-icon-btn red-border" onClick={onOpenControlRoom} title="DJ Control Room">
+          <i className="fa-solid fa-sliders"></i>
+        </button>
+      </header>
+
+      {/* Interactive Top Playlist Bar */}
+      <div className="soundbooth-playlist-bar" onClick={() => setIsQueueOpen(true)}>
+        <div className="playlist-bar-left">
+          <span className="playlist-icon">🎵</span>
+          <div className="playlist-info-text">
+            <span className="playlist-label">PLAYLIST</span>
+            <span className="playlist-name">{queueMeta.name}</span>
+          </div>
+        </div>
+        <div className="playlist-bar-right">
+          <div className="platform-badges">
+            {queueMeta.platforms.map((p, idx) => (
+              <span key={idx} title={p.name}>{p.icon}</span>
             ))}
           </div>
-          <span className="spotify-sdk-badge">
-            {spotifyPlayerReady ? "● Spotify SDK Ready" : "○ Spotify Web / API"}
-          </span>
+          <button type="button" className="queue-toggle-btn">
+            Track List <i className="fa-solid fa-chevron-down"></i>
+          </button>
         </div>
+      </div>
 
+      {/* Album Artwork & Metadata */}
+      <div className="soundbooth-content">
+        <img
+          src={currentTrack.artworkUrl}
+          alt="Album Art"
+          className="soundbooth-art"
+        />
+        <h2 className="soundbooth-song-title">{currentTrack.title}</h2>
+        <p className="soundbooth-artist">{currentTrack.artist}</p>
+        <p className="soundbooth-album">Album: {currentTrack.album}</p>
+      </div>
+
+      {/* Interactive Track Progress Scrubber Bar */}
+      <div className="soundbooth-progress-container">
+        <div className="soundbooth-progress-bar">
+          <div
+            className="soundbooth-progress-fill"
+            style={{ width: `${progressPercent}%` }}
+          ></div>
+          <input
+            type="range"
+            min={0}
+            max={effectiveDuration}
+            value={Math.min(effectiveDuration, Math.max(0, activePositionMs))}
+            onChange={handleScrubChange}
+            onMouseUp={commitScrub}
+            onTouchEnd={commitScrub}
+            onKeyUp={commitScrub}
+            aria-label="Seek track position"
+            className="soundbooth-scrubber-input"
+          />
+        </div>
+        <div className="soundbooth-time-row">
+          <span>{formatTime(activePositionMs)}</span>
+          <span>{durationMs > 0 ? formatTime(durationMs) : currentTrack.duration || "4:17"}</span>
+        </div>
+      </div>
+
+      {/* Full Playback Controls */}
+      <div className="soundbooth-playback-controls">
         <button
-          className={`soundbooth-queue-toggle-btn ${isQueueOpen ? "active" : ""}`}
-          onClick={() => setIsQueueOpen(!isQueueOpen)}
+          type="button"
+          className={`soundbooth-sub-control-btn ${isShuffled ? "active" : ""}`}
+          onClick={toggleShuffle}
+          title={isShuffled ? "Shuffle: On" : "Shuffle: Off"}
+          aria-pressed={isShuffled}
+          style={
+            isShuffled
+              ? {
+                  borderColor: "#ff1a1a",
+                  color: "#ff1a1a",
+                  backgroundColor: "rgba(255, 26, 26, 0.14)"
+                }
+              : undefined
+          }
         >
-          <i className="fa-solid fa-list-ul"></i> Queue ({queueTracks.length})
+          <i className="fa-solid fa-shuffle"></i>
+        </button>
+        <button type="button" className="soundbooth-sub-control-btn" onClick={playPrevious} title="Previous Track">
+          <i className="fa-solid fa-backward-step"></i>
+        </button>
+        <button type="button" className="soundbooth-main-play-btn" onClick={togglePlay} title={isPlaying ? "Pause" : "Play"}>
+          <i className={`fa-solid ${isPlaying ? "fa-pause" : "fa-play"}`}></i>
+        </button>
+        <button type="button" className="soundbooth-sub-control-btn" onClick={playNext} title="Next Track">
+          <i className="fa-solid fa-forward-step"></i>
+        </button>
+        <button
+          type="button"
+          className={`soundbooth-sub-control-btn ${repeatMode !== "off" ? "active" : ""}`}
+          onClick={cycleRepeatMode}
+          title={repeatTitle}
+          aria-pressed={repeatMode !== "off"}
+          style={
+            repeatMode !== "off"
+              ? {
+                  borderColor: "#ff1a1a",
+                  color: "#ff1a1a",
+                  backgroundColor: "rgba(255, 26, 26, 0.14)",
+                  position: "relative"
+                }
+              : { position: "relative" }
+          }
+        >
+          <i className="fa-solid fa-repeat"></i>
+          {repeatMode === "track" && (
+            <span
+              style={{
+                position: "absolute",
+                top: "3px",
+                right: "5px",
+                fontSize: "9px",
+                fontWeight: 700,
+                lineHeight: 1,
+                color: "#ff1a1a"
+              }}
+            >
+              1
+            </span>
+          )}
         </button>
       </div>
 
-      {playbackError && (
-        <div className="soundbooth-error-banner">
-          <i className="fa-solid fa-circle-exclamation"></i> {playbackError}
+      {/* SoundBooth Volume Control */}
+      <div className="soundbooth-volume-box">
+        <button
+          type="button"
+          onClick={handleToggleMute}
+          title={volume > 0 ? "Mute" : "Unmute"}
+          className="soundbooth-volume-btn"
+        >
+          <i
+            className={`fa-solid ${
+              volumePercent === 0
+                ? "fa-volume-xmark"
+                : volumePercent < 50
+                ? "fa-volume-low"
+                : "fa-volume-high"
+            }`}
+          ></i>
+        </button>
+        <div className="soundbooth-volume-slider-wrap">
+          <div className="soundbooth-volume-track">
+            <div
+              className="soundbooth-volume-fill"
+              style={{ width: `${volumePercent}%` }}
+            ></div>
+          </div>
+          <input
+            type="range"
+            min={0}
+            max={100}
+            value={volumePercent}
+            onChange={handleVolumeChange}
+            aria-label="Volume"
+            className="soundbooth-volume-input"
+          />
         </div>
-      )}
+        <span className="soundbooth-volume-value">{volumePercent}%</span>
+      </div>
 
-      <div className={`soundbooth-main-layout ${isQueueOpen ? "with-queue" : ""}`}>
-        <div className="soundbooth-stage">
-          <div className="soundbooth-artwork-frame">
-            <img
-              src={currentTrack?.artworkUrl || "https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=400"}
-              alt={currentTrack?.title || "Now Playing"}
-              className="soundbooth-artwork-img"
-            />
+      {/* Live Commentary Card with HTML5 Canvas Teleprompter & Right-Click Suppression */}
+      <div
+        className="soundbooth-commentary-card user-select-none"
+        onContextMenu={handleContextMenu}
+      >
+        <div className="soundbooth-commentary-header">
+          <span className="soundbooth-story-label">
+            <i className="fa-solid fa-comment-dots"></i>{" "}
+            {activeQuestion ? "DJ Reply" : "Story Behind The Song"}
+          </span>
+          <div className="commentary-controls-right" style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
+            <button
+              type="button"
+              onClick={handleToggleSpeak}
+              disabled={commentaryState.loading || !commentaryState.text}
+              style={{
+                background: isDjSpeaking ? "#ff1a1a" : "rgba(255, 26, 26, 0.14)",
+                border: "1px solid #ff1a1a",
+                color: "#ffffff",
+                padding: "4px 10px",
+                borderRadius: "999px",
+                fontSize: "11px",
+                fontWeight: 700,
+                cursor: commentaryState.loading || !commentaryState.text ? "not-allowed" : "pointer"
+              }}
+            >
+              <i className={`fa-solid ${isDjSpeaking ? "fa-stop" : "fa-volume-high"}`}></i>{" "}
+              {isDjSpeaking ? "Stop Voice" : "Speak Commentary"}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleToggleAutoSpeak}
+              style={{
+                background: autoSpeakEnabled ? "rgba(255, 26, 26, 0.22)" : "rgba(255,255,255,0.06)",
+                border: autoSpeakEnabled ? "1px solid #ff1a1a" : "1px solid rgba(255,255,255,0.2)",
+                color: autoSpeakEnabled ? "#ffffff" : "#a1a1aa",
+                padding: "4px 9px",
+                borderRadius: "999px",
+                fontSize: "11px",
+                fontWeight: 600,
+                cursor: "pointer"
+              }}
+              title="Automatically read commentary when a new track loads"
+            >
+              <i className="fa-solid fa-radio"></i> Auto-DJ: {autoSpeakEnabled ? "ON" : "OFF"}
+            </button>
+
+            <span className="soundbooth-host-tag">{activePersona.label}</span>
+            {activeQuestion && (
+              <button
+                type="button"
+                onClick={handleResetToStory}
+                title="Back to track story"
+                className="font-size-btn"
+              >
+                Story
+              </button>
+            )}
+            <div className="font-size-buttons">
+              <button type="button" onClick={decreaseText} title="Decrease text size" className="font-size-btn">A-</button>
+              <button type="button" onClick={increaseText} title="Increase text size" className="font-size-btn">A+</button>
+            </div>
           </div>
+        </div>
 
-          <div className="soundbooth-track-meta">
-            <h1 className="soundbooth-track-title">{currentTrack?.title || "No Track Selected"}</h1>
-            <p className="soundbooth-track-artist">{currentTrack?.artist || "Unknown Artist"}</p>
-            <p className="soundbooth-track-album">{currentTrack?.album || ""}</p>
-          </div>
+        {/* HTML5 Canvas Teleprompter (No DOM Text Nodes) */}
+        <CanvasTeleprompter text={commentaryState.text} fontSize={commentaryFontSize} />
 
-          {/* Live AI DJ Commentary Teleprompter */}
-          <div className="soundbooth-teleprompter-box">
-            <div className="teleprompter-header" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                <span className="teleprompter-badge">
-                  <i className="fa-solid fa-microphone-lines"></i> {activePersona.label} • {commentarySource}
+        {/* Interactive Smart Assistant Prompt */}
+        <form
+          onSubmit={handleAskSubmit}
+          style={{ display: "flex", gap: "6px", marginTop: "10px" }}
+        >
+          <input
+            type="text"
+            value={assistantQuestion}
+            onChange={(e) => setAssistantQuestion(e.target.value)}
+            placeholder="Ask about this track or artist..."
+            aria-label="Ask about this track or artist"
+            style={{
+              flex: 1,
+              padding: "7px 10px",
+              borderRadius: "6px",
+              border: "1px solid rgba(255,255,255,0.16)",
+              backgroundColor: "rgba(0,0,0,0.35)",
+              color: "#ffffff",
+              fontSize: "13px"
+            }}
+          />
+          <button
+            type="submit"
+            style={{
+              padding: "7px 12px",
+              borderRadius: "6px",
+              border: "1px solid #ff1a1a",
+              backgroundColor: "rgba(255, 26, 26, 0.2)",
+              color: "#ffffff",
+              fontSize: "12px",
+              cursor: "pointer"
+            }}
+          >
+            Ask DJ
+          </button>
+        </form>
+
+        {/* Attribution Pill Box (Clean Source Name) */}
+        <div className="commentary-attribution-wrapper">
+          <span className="commentary-attribution-pill">
+            {commentaryState.loading ? "Looking up notes..." : commentaryState.source}
+          </span>
+        </div>
+      </div>
+
+      {/* Gapviz Red Control Room Button */}
+      <button type="button" className="soundbooth-control-room-btn" onClick={onOpenControlRoom}>
+        <i className="fa-solid fa-sliders"></i>
+        <span>🎛️ OPEN DJ CONTROL ROOM</span>
+      </button>
+
+      {/* Slide-Up Playlist Queue Drawer */}
+      {isQueueOpen && (
+        <div className="soundbooth-queue-overlay">
+          <div className="soundbooth-queue-drawer">
+            <div className="queue-drawer-header">
+              <div className="queue-drawer-title-group">
+                <h3>{queueMeta.name}</h3>
+                <span className="queue-subtitle">
+                  {queueMeta.platforms.map((p) => p.icon).join(" ")} Connected Playlist • {queueMeta.tracks.length} Tracks
                 </span>
               </div>
-
-              <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-                <button
-                  type="button"
-                  onClick={handleToggleSpeak}
-                  disabled={isLoadingCommentary || !commentaryText}
-                  style={{
-                    background: isDjSpeaking ? "#ff3344" : "rgba(255, 51, 68, 0.14)",
-                    border: "1px solid #ff3344",
-                    color: "#fff",
-                    padding: "5px 12px",
-                    borderRadius: "999px",
-                    fontSize: "12px",
-                    fontWeight: 700,
-                    cursor: isLoadingCommentary || !commentaryText ? "not-allowed" : "pointer"
-                  }}
-                >
-                  <i className={`fa-solid ${isDjSpeaking ? "fa-stop" : "fa-volume-high"}`}></i>{" "}
-                  {isDjSpeaking ? "Stop Voice" : "Speak Commentary"}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleToggleAutoSpeak}
-                  style={{
-                    background: autoSpeakEnabled ? "rgba(255, 51, 68, 0.22)" : "rgba(255,255,255,0.06)",
-                    border: autoSpeakEnabled ? "1px solid #ff3344" : "1px solid rgba(255,255,255,0.2)",
-                    color: autoSpeakEnabled ? "#fff" : "#a1a1aa",
-                    padding: "5px 10px",
-                    borderRadius: "999px",
-                    fontSize: "12px",
-                    fontWeight: 600,
-                    cursor: "pointer"
-                  }}
-                  title="Automatically read commentary when a new track loads"
-                >
-                  <i className="fa-solid fa-radio"></i> Auto-DJ: {autoSpeakEnabled ? "ON" : "OFF"}
-                </button>
-              </div>
-            </div>
-
-            <CanvasTeleprompter text={displayedCommentary} isPlaying={isPlaying} />
-          </div>
-
-          {/* Scrubber Timeline */}
-          <div className="soundbooth-scrubber-section">
-            <span className="scrubber-time">{formatTime(displayPosMs)}</span>
-            <input
-              type="range"
-              min="0"
-              max="100"
-              step="0.1"
-              value={progressPercent}
-              onChange={handleScrubChange}
-              onMouseUp={handleScrubCommit}
-              onTouchEnd={handleScrubCommit}
-              onKeyUp={handleScrubCommit}
-              className="soundbooth-scrubber-input"
-              aria-label="Seek track position"
-            />
-            <span className="scrubber-time">{formatTime(effectiveDurationMs)}</span>
-          </div>
-
-          {/* Transport Controls */}
-          <div className="soundbooth-transport-row">
-            <button
-              className={`transport-secondary-btn ${isShuffled ? "active" : ""}`}
-              onClick={toggleShuffle}
-              title="Shuffle"
-            >
-              <i className="fa-solid fa-shuffle"></i>
-            </button>
-
-            <button
-              className="transport-step-btn"
-              onClick={playPrevious}
-              title="Previous Track"
-            >
-              <i className="fa-solid fa-backward-step"></i>
-            </button>
-
-            <button
-              className="transport-play-btn"
-              onClick={togglePlay}
-              title={isPlaying ? "Pause" : "Play"}
-            >
-              <i className={`fa-solid ${isPlaying ? "fa-pause" : "fa-play"}`}></i>
-            </button>
-
-            <button
-              className="transport-step-btn"
-              onClick={playNext}
-              title="Next Track"
-            >
-              <i className="fa-solid fa-forward-step"></i>
-            </button>
-
-            <button
-              className={`transport-secondary-btn ${repeatMode !== "off" ? "active" : ""}`}
-              onClick={cycleRepeatMode}
-              title={`Repeat: ${repeatMode}`}
-            >
-              <i className={getRepeatIconClass()}></i>
-              {repeatMode === "track" && <span className="repeat-one-badge">1</span>}
-            </button>
-          </div>
-
-          {/* Volume Control */}
-          <div className="soundbooth-volume-row">
-            <i className="fa-solid fa-volume-low volume-icon"></i>
-            <input
-              type="range"
-              min="0"
-              max="100"
-              value={volumePercent}
-              onChange={handleVolumeChange}
-              className="soundbooth-volume-input"
-              aria-label="Volume"
-            />
-            <span className="volume-percent-label">{volumePercent}%</span>
-          </div>
-        </div>
-
-        {/* Slide-Out / Side Queue Drawer */}
-        {isQueueOpen && (
-          <aside className="soundbooth-queue-drawer">
-            <div className="queue-drawer-header">
-              <h3>Up Next</h3>
-              <button className="queue-close-btn" onClick={() => setIsQueueOpen(false)}>
+              <button type="button" className="queue-close-btn" onClick={() => setIsQueueOpen(false)} title="Close Queue">
                 <i className="fa-solid fa-xmark"></i>
               </button>
             </div>
-            <div className="queue-drawer-list">
-              {queueTracks.length === 0 ? (
-                <p className="queue-empty-msg">No tracks in current queue.</p>
-              ) : (
-                queueTracks.map((track, idx) => {
-                  const isCurrent = idx === activeQueueIndex;
-                  return (
-                    <div
-                      key={`${track.id || track.trackKey || idx}-${idx}`}
-                      className={`queue-drawer-item ${isCurrent ? "is-current" : ""}`}
-                      onClick={() => handleSelectQueueTrack(idx)}
-                    >
-                      <div className="queue-item-index">
-                        {isCurrent ? <i className="fa-solid fa-volume-high"></i> : idx + 1}
-                      </div>
-                      <div className="queue-item-info">
-                        <div className="queue-item-title">{track.title}</div>
-                        <div className="queue-item-artist">{track.artist}</div>
-                      </div>
-                      {track.duration && <div className="queue-item-duration">{track.duration}</div>}
+
+            <div className="queue-tracks-list">
+              {queueMeta.tracks.map((track, idx) => {
+                let statusClass = "";
+                if (track.status === "played") statusClass = "track-played";
+                if (track.status === "current") statusClass = "track-current";
+                if (track.status === "upcoming") statusClass = "track-upcoming";
+
+                return (
+                  <div
+                    key={track.id}
+                    className={`queue-track-item ${statusClass}`}
+                    onClick={() => {
+                      selectQueueIndex(idx);
+                      setIsQueueOpen(false);
+                    }}
+                  >
+                    <span className="track-number">
+                      {track.status === "current" ? "▶" : String(idx + 1).padStart(2, "0")}
+                    </span>
+                    <div className="queue-track-meta">
+                      <span className="queue-track-title">{track.title}</span>
+                      <span className="queue-track-artist">{track.artist}</span>
                     </div>
-                  );
-                })
-              )}
+                    <span className="queue-track-status-badge">
+                      {track.status === "played" && "Played"}
+                      {track.status === "current" && (
+                        <span className="now-playing-badge-inner">
+                          <span className={`equalizer-bars ${isPlaying ? "is-animating" : ""}`} aria-hidden="true">
+                            <span className="eq-bar eq-bar-1"></span>
+                            <span className="eq-bar eq-bar-2"></span>
+                            <span className="eq-bar eq-bar-3"></span>
+                          </span>
+                          <span>Now Playing</span>
+                        </span>
+                      )}
+                      {track.status === "upcoming" && "Up Next"}
+                    </span>
+                  </div>
+                );
+              })}
             </div>
-          </aside>
-        )}
-      </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
