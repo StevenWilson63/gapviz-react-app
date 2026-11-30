@@ -1,4 +1,3 @@
-
 // src/services/commentaryService.js
 
 const MUSICBRAINZ_USER_AGENT = "Gapviz/1.0 (contact@gapviz.app)";
