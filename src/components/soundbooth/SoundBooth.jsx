@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useRef } from "react";
 import { usePlayer } from "../../context/PlayerContext";
-import { fetchTrackCommentary } from "../../services/commentaryService";
+import { DJ_PERSONAS, fetchTrackCommentary } from "../../services/commentaryService";
 import "./SoundBooth.css";
 
 const formatTime = (ms) => {
@@ -92,6 +92,9 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     queueMeta
   } = usePlayer();
 
+  const [selectedPersona, setSelectedPersona] = useState("curator");
+  const [assistantQuestion, setAssistantQuestion] = useState("");
+  const [activeQuestion, setActiveQuestion] = useState("");
   const [commentaryFontSize, setCommentaryFontSize] = useState(15);
   const [commentaryState, setCommentaryState] = useState({
     text: "Cueing up liner notes and track context...",
@@ -109,6 +112,12 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     }
   }, [volume]);
 
+  // Reset custom question when switching to a different track
+  useEffect(() => {
+    setActiveQuestion("");
+    setAssistantQuestion("");
+  }, [currentTrack?.trackKey, currentTrack?.id, currentTrack?.title]);
+
   useEffect(() => {
     if (!isOpen || !currentTrack) return undefined;
 
@@ -119,7 +128,8 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     }));
 
     fetchTrackCommentary(currentTrack, {
-      persona: "curator",
+      persona: selectedPersona,
+      question: activeQuestion,
       signal: controller.signal
     })
       .then((result) => {
@@ -143,7 +153,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       });
 
     return () => controller.abort();
-  }, [isOpen, currentTrack]);
+  }, [isOpen, currentTrack, selectedPersona, activeQuestion]);
 
   if (!isOpen) return null;
 
@@ -157,6 +167,18 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
 
   const handleContextMenu = (e) => {
     e.preventDefault();
+  };
+
+  const handleAskSubmit = (e) => {
+    e.preventDefault();
+    const trimmed = assistantQuestion.trim();
+    if (!trimmed) return;
+    setActiveQuestion(trimmed);
+  };
+
+  const handleResetToStory = () => {
+    setActiveQuestion("");
+    setAssistantQuestion("");
   };
 
   const effectiveDuration = durationMs > 0 ? durationMs : 257000;
@@ -199,6 +221,9 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       : repeatMode === "context"
       ? "Repeat: Queue / Playlist"
       : "Repeat: Off";
+
+  const currentPersonaObj =
+    DJ_PERSONAS.find((p) => p.id === selectedPersona) || DJ_PERSONAS[0];
 
   return (
     <div className="soundbooth-overlay">
@@ -377,6 +402,32 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         <span className="soundbooth-volume-value">{volumePercent}%</span>
       </div>
 
+      {/* DJ Persona Selector Strip */}
+      <div className="soundbooth-persona-bar" style={{ display: "flex", flexWrap: "wrap", gap: "6px", padding: "0 16px 10px" }}>
+        {DJ_PERSONAS.map((persona) => {
+          const isSelected = persona.id === selectedPersona;
+          return (
+            <button
+              key={persona.id}
+              type="button"
+              onClick={() => setSelectedPersona(persona.id)}
+              title={persona.tagline}
+              style={{
+                padding: "5px 10px",
+                borderRadius: "999px",
+                fontSize: "12px",
+                cursor: "pointer",
+                border: isSelected ? "1px solid #ff1a1a" : "1px solid rgba(255,255,255,0.18)",
+                backgroundColor: isSelected ? "rgba(255, 26, 26, 0.18)" : "rgba(255,255,255,0.04)",
+                color: isSelected ? "#ffffff" : "#b3b3b3"
+              }}
+            >
+              {persona.label}
+            </button>
+          );
+        })}
+      </div>
+
       {/* Live Commentary Card with HTML5 Canvas Teleprompter & Right-Click Suppression */}
       <div
         className="soundbooth-commentary-card user-select-none"
@@ -384,10 +435,21 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       >
         <div className="soundbooth-commentary-header">
           <span className="soundbooth-story-label">
-            <i className="fa-solid fa-comment-dots"></i> Story Behind The Song
+            <i className="fa-solid fa-comment-dots"></i>{" "}
+            {activeQuestion ? `DJ Reply · ${currentPersonaObj.label}` : `Story · ${currentPersonaObj.label}`}
           </span>
           <div className="commentary-controls-right">
-            <span className="soundbooth-host-tag">DJ Rude Boy</span>
+            <span className="soundbooth-host-tag">{currentPersonaObj.hostName}</span>
+            {activeQuestion && (
+              <button
+                type="button"
+                onClick={handleResetToStory}
+                title="Back to track story"
+                className="font-size-btn"
+              >
+                Story
+              </button>
+            )}
             <div className="font-size-buttons">
               <button type="button" onClick={decreaseText} title="Decrease text size" className="font-size-btn">A-</button>
               <button type="button" onClick={increaseText} title="Increase text size" className="font-size-btn">A+</button>
@@ -397,6 +459,43 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
 
         {/* HTML5 Canvas Teleprompter (No DOM Text Nodes) */}
         <CanvasTeleprompter text={commentaryState.text} fontSize={commentaryFontSize} />
+
+        {/* Interactive Smart Assistant Prompt */}
+        <form
+          onSubmit={handleAskSubmit}
+          style={{ display: "flex", gap: "6px", marginTop: "10px" }}
+        >
+          <input
+            type="text"
+            value={assistantQuestion}
+            onChange={(e) => setAssistantQuestion(e.target.value)}
+            placeholder={`Ask ${currentPersonaObj.label} about this track...`}
+            aria-label="Ask the DJ about this track"
+            style={{
+              flex: 1,
+              padding: "7px 10px",
+              borderRadius: "6px",
+              border: "1px solid rgba(255,255,255,0.16)",
+              backgroundColor: "rgba(0,0,0,0.35)",
+              color: "#ffffff",
+              fontSize: "13px"
+            }}
+          />
+          <button
+            type="submit"
+            style={{
+              padding: "7px 12px",
+              borderRadius: "6px",
+              border: "1px solid #ff1a1a",
+              backgroundColor: "rgba(255, 26, 26, 0.2)",
+              color: "#ffffff",
+              fontSize: "12px",
+              cursor: "pointer"
+            }}
+          >
+            Ask DJ
+          </button>
+        </form>
 
         {/* Attribution Pill Box (Clean Source Name) */}
         <div className="commentary-attribution-wrapper">

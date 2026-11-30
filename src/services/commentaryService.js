@@ -9,44 +9,50 @@ const COMMENTARY_ENDPOINT =
 
 const commentaryCache = new Map();
 
-const DJ_PERSONAS = {
-  curator: {
+export const DJ_PERSONAS = [
+  {
     id: "curator",
     label: "The Curator",
     hostName: "DJ Rude Boy",
-    prefix: "Liner notes"
+    tagline: "Calm, intelligent liner notes"
   },
-  cool_friend: {
+  {
     id: "cool_friend",
     label: "The Cool Friend",
     hostName: "DJ Rude Boy",
-    prefix: "Quick spin note"
+    tagline: "Relaxed & conversational"
   },
-  rock_jock: {
+  {
     id: "rock_jock",
     label: "The Rock Jock",
     hostName: "DJ Rude Boy",
-    prefix: "Backstage spin"
+    tagline: "Punchy & high-energy"
   },
-  late_night: {
+  {
     id: "late_night",
     label: "Late Night Spinner",
     hostName: "DJ Rude Boy",
-    prefix: "After-hours note"
+    tagline: "Smooth & atmospheric"
   }
-};
+];
+
+const PERSONA_MAP = DJ_PERSONAS.reduce((acc, p) => {
+  acc[p.id] = p;
+  return acc;
+}, {});
 
 const normalizePersona = (personaKey) => {
-  if (!personaKey) return DJ_PERSONAS.curator;
+  if (!personaKey) return PERSONA_MAP.curator;
   const normalized = String(personaKey).toLowerCase().replace(/[\s-]+/g, "_");
-  return DJ_PERSONAS[normalized] || DJ_PERSONAS.curator;
+  return PERSONA_MAP[normalized] || PERSONA_MAP.curator;
 };
 
-const buildCacheKey = (track, personaId) => {
+const buildCacheKey = (track, personaId, question = "") => {
   const title = String(track?.title || "").trim().toLowerCase();
   const artist = String(track?.artist || "").trim().toLowerCase();
   const album = String(track?.album || "").trim().toLowerCase();
-  return `${personaId}::${title}::${artist}::${album}`;
+  const q = String(question || "").trim().toLowerCase();
+  return `${personaId}::${title}::${artist}::${album}::${q}`;
 };
 
 const fetchMusicBrainzContext = async (title, artist, signal) => {
@@ -67,15 +73,11 @@ const fetchMusicBrainzContext = async (title, artist, signal) => {
     if (!rec) return null;
 
     const firstRelease = Array.isArray(rec.releases) ? rec.releases[0] : null;
-    const releaseTitle = firstRelease?.title || null;
-    const releaseDate = firstRelease?.date || null;
-    const disambiguation = rec.disambiguation || null;
-
     return {
       recordingTitle: rec.title || title,
-      releaseTitle,
-      releaseDate,
-      disambiguation
+      releaseTitle: firstRelease?.title || null,
+      releaseDate: firstRelease?.date || null,
+      disambiguation: rec.disambiguation || null
     };
   } catch {
     return null;
@@ -119,6 +121,45 @@ const fetchWikipediaSummary = async (title, artist, signal) => {
   return null;
 };
 
+const buildAssistantAnswer = (question, track, persona, mbContext, wikiContext) => {
+  const qLower = String(question || "").toLowerCase();
+  const title = track?.title || "this track";
+  const artist = track?.artist || "this artist";
+  const album =
+    track?.album && track.album !== "Master Vault"
+      ? track.album
+      : mbContext?.releaseTitle || "its release";
+  const year = mbContext?.releaseDate ? mbContext.releaseDate.slice(0, 4) : null;
+
+  const factLine = wikiContext?.summary
+    ? ` ${wikiContext.summary}`
+    : year
+    ? ` Released around ${year} on ${album}.`
+    : ` Featured on ${album}.`;
+
+  if (qLower.includes("album") || qLower.includes("release") || qLower.includes("year")) {
+    return `"${title}" by ${artist} ties to ${album}${year ? ` (${year})` : ""}.${factLine}`;
+  }
+
+  if (qLower.includes("who") || qLower.includes("artist") || qLower.includes("band")) {
+    return `You're tuned in to ${artist} on "${title}".${factLine}`;
+  }
+
+  if (persona.id === "rock_jock") {
+    return `Here's the scoop on "${title}" by ${artist}: it hits hard out of ${album}.${factLine} Crank it up!`;
+  }
+
+  if (persona.id === "late_night") {
+    return `After-hours note on "${title}" by ${artist} (${album}):${factLine} Let that settle in.`;
+  }
+
+  if (persona.id === "cool_friend") {
+    return `So for "${title}" by ${artist} off ${album}—${factLine.trim()}`;
+  }
+
+  return `"${title}" by ${artist} (${album}):${factLine}`;
+};
+
 const buildFallbackCommentary = (track, persona, mbContext, wikiContext) => {
   const title = track?.title || "this track";
   const artist = track?.artist || "this artist";
@@ -144,8 +185,16 @@ const buildFallbackCommentary = (track, persona, mbContext, wikiContext) => {
   }
 
   if (wikiContext?.summary) {
+    const intro =
+      persona.id === "rock_jock"
+        ? `Cueing up ${artist} — "${title}"! `
+        : persona.id === "late_night"
+        ? `Late night spin — "${title}" by ${artist}. `
+        : persona.id === "cool_friend"
+        ? `Check this out on "${title}" by ${artist}: `
+        : "";
     return {
-      text: `"${wikiContext.summary}"`,
+      text: `"${intro}${wikiContext.summary}"`,
       source: "Wikipedia",
       persona: persona.id
     };
@@ -195,7 +244,8 @@ export async function fetchTrackCommentary(track, options = {}) {
   }
 
   const persona = normalizePersona(options.persona);
-  const cacheKey = buildCacheKey(track, persona.id);
+  const question = typeof options.question === "string" ? options.question.trim() : "";
+  const cacheKey = buildCacheKey(track, persona.id, question);
 
   if (!options.forceRefresh && commentaryCache.has(cacheKey)) {
     return commentaryCache.get(cacheKey);
@@ -206,7 +256,6 @@ export async function fetchTrackCommentary(track, options = {}) {
   const artist = track.artist || "";
   const album = track.album || "";
 
-  // Optional backend RAG / Mistral endpoint when configured
   if (COMMENTARY_ENDPOINT) {
     try {
       const res = await fetch(COMMENTARY_ENDPOINT, {
@@ -217,7 +266,8 @@ export async function fetchTrackCommentary(track, options = {}) {
           title,
           artist,
           album,
-          persona: persona.id
+          persona: persona.id,
+          question: question || undefined
         })
       });
 
@@ -238,7 +288,6 @@ export async function fetchTrackCommentary(track, options = {}) {
       if (signal?.aborted) {
         throw new DOMException("Aborted", "AbortError");
       }
-      // Fall back cleanly to open metadata + local persona line
     }
   }
 
@@ -251,7 +300,14 @@ export async function fetchTrackCommentary(track, options = {}) {
     throw new DOMException("Aborted", "AbortError");
   }
 
-  const result = buildFallbackCommentary(track, persona, mbContext, wikiContext);
+  const result = question
+    ? {
+        text: buildAssistantAnswer(question, track, persona, mbContext, wikiContext),
+        source: wikiContext ? "Wikipedia" : mbContext ? "MusicBrainz" : "DJ Assistant",
+        persona: persona.id
+      }
+    : buildFallbackCommentary(track, persona, mbContext, wikiContext);
+
   commentaryCache.set(cacheKey, result);
   return result;
 }
