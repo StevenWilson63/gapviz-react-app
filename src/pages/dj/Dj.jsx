@@ -1,6 +1,18 @@
-import React, { useState } from "react";
+// Dj.jsx
+
+import React, { useState, useEffect } from "react";
 import MobileFooter from "../../components/mobile-footer/MobileFooter";
 import "./Dj.css";
+
+const DJ_CONFIG_STORAGE_KEY = "gapviz_dj_config_v1";
+const DJ_PERSONA_STORAGE_KEY = "gapviz_dj_persona_v1";
+
+const STYLE_TO_PERSONA_ID = {
+  Curator: "curator",
+  Cool: "cool_friend",
+  Rock: "rock_jock",
+  Late: "late_night"
+};
 
 export default function Dj() {
   // Navigation & Vault State
@@ -38,11 +50,11 @@ export default function Dj() {
   const [energyLevel, setEnergyLevel] = useState("Energetic");
   const [deliveryStyle, setDeliveryStyle] = useState("Rock DJ");
   const [speakingSpeed, setSpeakingSpeed] = useState("Standard");
-  const [commentaryFocus, setCommentaryFocus] = useState("Storyteller");
+  const [commentaryFocus, setCommentaryFocus] = useState("Fact Expert");
   const [formality, setFormality] = useState("Casual");
   const [genreAdaptability, setGenreAdaptability] = useState("Dynamic Flex");
-  const [performanceVibe, setPerformanceVibe] = useState("Deep Storyteller"); // Conversational, Storyteller, Theatrical & Wry
-  const [expressionDynamics, setExpressionDynamics] = useState("Standard Radio Punch"); // Mellow, Standard, High Octane
+  const [performanceVibe, setPerformanceVibe] = useState("Deep Storyteller");
+  const [expressionDynamics, setExpressionDynamics] = useState("Standard Radio Punch");
 
   // Persona Shuffle & Timeline Trivia (Tier 2)
   const [enablePersonaShuffle, setEnablePersonaShuffle] = useState(false);
@@ -51,10 +63,118 @@ export default function Dj() {
   const [timelineFrequency, setTimelineFrequency] = useState(2);
 
   // Studio Pro Controls (Tier 3 - B2B & Technophobe Suite)
-  const [duckingLevel, setDuckingLevel] = useState(30); // Music Bed Ducking %
+  const [duckingLevel, setDuckingLevel] = useState(30);
   const [masterCompressor, setMasterCompressor] = useState("Broadcast Safe");
   const [studioAcoustics, setStudioAcoustics] = useState("Dead Studio (Dry)");
   const [vumeterActive, setVumeterActive] = useState(true);
+
+  // Load saved DJ config on mount
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(DJ_CONFIG_STORAGE_KEY);
+      if (!raw) return;
+      const cfg = JSON.parse(raw);
+      if (cfg.activeDjId) setActiveDjId(cfg.activeDjId);
+      if (cfg.customDjName) setCustomDjName(cfg.customDjName);
+      if (cfg.selectedPersona) setSelectedPersona(cfg.selectedPersona);
+      if (cfg.gender) setGender(cfg.gender);
+      if (cfg.ageStyle) setAgeStyle(cfg.ageStyle);
+      if (cfg.language) setLanguage(cfg.language);
+      if (cfg.userName) setUserName(cfg.userName);
+      if (cfg.userPhonetic) setUserPhonetic(cfg.userPhonetic);
+      if (cfg.commentaryLength) setCommentaryLength(cfg.commentaryLength);
+      if (cfg.commentaryTiming) setCommentaryTiming(cfg.commentaryTiming);
+      if (cfg.voiceTone) setVoiceTone(cfg.voiceTone);
+      if (cfg.energyLevel) setEnergyLevel(cfg.energyLevel);
+      if (cfg.deliveryStyle) setDeliveryStyle(cfg.deliveryStyle);
+      if (cfg.speakingSpeed) setSpeakingSpeed(cfg.speakingSpeed);
+      if (cfg.commentaryFocus) setCommentaryFocus(cfg.commentaryFocus);
+      if (cfg.formality) setFormality(cfg.formality);
+      if (cfg.genreAdaptability) setGenreAdaptability(cfg.genreAdaptability);
+      if (cfg.performanceVibe) setPerformanceVibe(cfg.performanceVibe);
+      if (cfg.expressionDynamics) setExpressionDynamics(cfg.expressionDynamics);
+      if (typeof cfg.enablePersonaShuffle === "boolean") setEnablePersonaShuffle(cfg.enablePersonaShuffle);
+      if (cfg.shuffleMode) setShuffleMode(cfg.shuffleMode);
+      if (typeof cfg.enableTimelineTrivia === "boolean") setEnableTimelineTrivia(cfg.enableTimelineTrivia);
+      if (typeof cfg.timelineFrequency === "number") setTimelineFrequency(cfg.timelineFrequency);
+      if (typeof cfg.duckingLevel === "number") setDuckingLevel(cfg.duckingLevel);
+      if (cfg.masterCompressor) setMasterCompressor(cfg.masterCompressor);
+      if (cfg.studioAcoustics) setStudioAcoustics(cfg.studioAcoustics);
+      if (typeof cfg.vumeterActive === "boolean") setVumeterActive(cfg.vumeterActive);
+    } catch {
+      // Ignore storage read errors
+    }
+  }, []);
+
+  // Persist DJ config & active persona whenever settings change
+  useEffect(() => {
+    try {
+      const personaSlug = STYLE_TO_PERSONA_ID[selectedPersona] || "curator";
+      localStorage.setItem(DJ_PERSONA_STORAGE_KEY, personaSlug);
+
+      const payload = {
+        activeDjId,
+        customDjName,
+        selectedPersona,
+        personaSlug,
+        gender,
+        ageStyle,
+        language,
+        userName,
+        userPhonetic,
+        commentaryLength,
+        commentaryTiming,
+        voiceTone,
+        energyLevel,
+        deliveryStyle,
+        speakingSpeed,
+        commentaryFocus,
+        formality,
+        genreAdaptability,
+        performanceVibe,
+        expressionDynamics,
+        enablePersonaShuffle,
+        shuffleMode,
+        enableTimelineTrivia,
+        timelineFrequency,
+        duckingLevel,
+        masterCompressor,
+        studioAcoustics,
+        vumeterActive
+      };
+      localStorage.setItem(DJ_CONFIG_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage write errors
+    }
+  }, [
+    activeDjId,
+    customDjName,
+    selectedPersona,
+    gender,
+    ageStyle,
+    language,
+    userName,
+    userPhonetic,
+    commentaryLength,
+    commentaryTiming,
+    voiceTone,
+    energyLevel,
+    deliveryStyle,
+    speakingSpeed,
+    commentaryFocus,
+    formality,
+    genreAdaptability,
+    performanceVibe,
+    expressionDynamics,
+    enablePersonaShuffle,
+    shuffleMode,
+    enableTimelineTrivia,
+    timelineFrequency,
+    duckingLevel,
+    masterCompressor,
+    studioAcoustics,
+    vumeterActive
+  ]);
 
   // Handler for Tier 1 Persona Card Click (Auto-Syncs Tier 2 Delivery Style Default)
   const handlePersonaSelect = (personaKey) => {
@@ -445,7 +565,6 @@ export default function Dj() {
           <div className="dj-card">
             <div className="dj-card-title">FINE-TUNING MATRIX</div>
 
-            {/* Performance Delivery Vibe (Conversational vs. Theatrical & Sarcasm) */}
             <div className="form-group">
               <label className="form-label">Performance Delivery Vibe</label>
               <select
@@ -459,7 +578,6 @@ export default function Dj() {
               </select>
             </div>
 
-            {/* Expression & Dynamics (Excitement, Emphasis & Pauses) */}
             <div className="form-group">
               <label className="form-label">Expression & Dynamics</label>
               <select

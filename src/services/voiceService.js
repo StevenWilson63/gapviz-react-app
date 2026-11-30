@@ -5,6 +5,8 @@ const KOKORO_TTS_URL =
     ? String(import.meta.env.VITE_KOKORO_TTS_URL).trim()
     : "";
 
+const DJ_CONFIG_STORAGE_KEY = "gapviz_dj_config_v1";
+
 const PERSONA_VOICE_MAP = {
   curator: {
     kokoroVoice: "af_bella",
@@ -26,6 +28,24 @@ const PERSONA_VOICE_MAP = {
     rate: 0.92,
     pitch: 0.94
   }
+};
+
+const getSavedDjConfig = () => {
+  if (typeof window === "undefined" || !window.localStorage) {
+    return {};
+  }
+  try {
+    const raw = window.localStorage.getItem(DJ_CONFIG_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+};
+
+const resolveRateFromConfig = (baseRate, speakingSpeed) => {
+  if (speakingSpeed === "Slow") return Math.max(0.75, baseRate - 0.14);
+  if (speakingSpeed === "Fast") return Math.min(1.35, baseRate + 0.16);
+  return baseRate;
 };
 
 class VoiceService {
@@ -93,10 +113,12 @@ class VoiceService {
 
     this.stop();
 
-    const personaKey = String(options.persona || "curator")
+    const cfg = getSavedDjConfig();
+    const personaKey = String(options.persona || cfg.personaSlug || "curator")
       .toLowerCase()
       .replace(/[\s-]+/g, "_");
     const voiceConfig = PERSONA_VOICE_MAP[personaKey] || PERSONA_VOICE_MAP.curator;
+    const finalRate = options.speed || resolveRateFromConfig(voiceConfig.rate, cfg.speakingSpeed);
 
     // 1. Future Kokoro TTS endpoint (active only if VITE_KOKORO_TTS_URL is set)
     if (KOKORO_TTS_URL) {
@@ -110,7 +132,8 @@ class VoiceService {
             text: cleanText,
             voice: options.voice || voiceConfig.kokoroVoice,
             persona: personaKey,
-            speed: options.speed || voiceConfig.rate
+            speed: finalRate,
+            djConfig: cfg
           })
         });
 
@@ -150,7 +173,7 @@ class VoiceService {
       return await new Promise((resolve) => {
         try {
           const utterance = new SpeechSynthesisUtterance(cleanText);
-          utterance.rate = voiceConfig.rate;
+          utterance.rate = finalRate;
           utterance.pitch = voiceConfig.pitch;
           utterance.onstart = () => this.setSpeaking(true);
           utterance.onend = () => {
