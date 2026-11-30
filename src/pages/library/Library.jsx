@@ -65,7 +65,7 @@ const isSameTrack = (a, b) => {
 };
 
 export default function Library() {
-  const { playTrack, currentTrack, isPlaying } = usePlayer();
+  const { playTrack, currentTrack, isPlaying, queueMeta } = usePlayer();
 
   const [activeTab, setActiveTab] = useState("playlists");
   const [searchQuery, setSearchQuery] = useState("");
@@ -521,13 +521,33 @@ export default function Library() {
 
   const matchesSearch = (text) => (text || "").toLowerCase().includes(searchQuery.toLowerCase());
 
-  // Filter & Sort Logic
+  const isActivePlaylistItem = useCallback(
+    (playlist) => {
+      if (!playlist) return false;
+      const activeQueueName = (queueMeta?.name || "").trim().toLowerCase();
+      if (activeQueueName && playlist.name.trim().toLowerCase() === activeQueueName) {
+        return true;
+      }
+      if (Array.isArray(queueMeta?.tracks) && currentTrack) {
+        return queueMeta.tracks.some((t) => isSameTrack(t, currentTrack));
+      }
+      return false;
+    },
+    [queueMeta, currentTrack]
+  );
+
+  // Filter & Sort Logic (Active playlist always floats to top regardless of sort)
   const activePlaylists = libraryData.playlists.filter((p) => !p.isArchived);
   const archivedPlaylists = libraryData.playlists.filter((p) => p.isArchived);
 
   const filteredPlaylists = (showArchived ? archivedPlaylists : activePlaylists)
     .filter((p) => matchesSearch(p.name) || matchesSearch(p.curator))
     .sort((a, b) => {
+      const aActive = isActivePlaylistItem(a);
+      const bActive = isActivePlaylistItem(b);
+      if (aActive && !bActive) return -1;
+      if (!aActive && bActive) return 1;
+
       if (playlistGridSort === "az") return a.name.localeCompare(b.name);
       if (playlistGridSort === "tracks") return b.count - a.count;
       return (b.sortOrder || 0) - (a.sortOrder || 0);
@@ -756,34 +776,49 @@ export default function Library() {
               {filteredPlaylists.length === 0 ? (
                 <p style={{ color: "#aaa", padding: "20px" }}>No playlists found.</p>
               ) : (
-                filteredPlaylists.map((item) => (
-                  <div
-                    key={item.id}
-                    ref={(el) => {
-                      if (el) playlistCardRefs.current.set(item.id, el);
-                      else playlistCardRefs.current.delete(item.id);
-                    }}
-                    className="library-card"
-                    style={{ position: "relative" }}
-                  >
-                    <div onClick={() => handleSelectPlaylist(item)} style={{ cursor: "pointer" }}>
-                      <div className="card-top-row">
-                        <span className="card-badge-label">{item.isCustom ? "CUSTOM" : item.isShell && item.spotifyOwned ? "SPOTIFY-MADE" : "PLAYLIST"}</span>
-                        <div className="platform-badges">{item.platforms.join(" ")}</div>
+                filteredPlaylists.map((item) => {
+                  const isPlaylistPlayingNow = isActivePlaylistItem(item);
+                  return (
+                    <div
+                      key={item.id}
+                      ref={(el) => {
+                        if (el) playlistCardRefs.current.set(item.id, el);
+                        else playlistCardRefs.current.delete(item.id);
+                      }}
+                      className={`library-card ${isPlaylistPlayingNow ? "playlist-card-playing-now" : ""}`}
+                      style={{ position: "relative" }}
+                    >
+                      <div onClick={() => handleSelectPlaylist(item)} style={{ cursor: "pointer" }}>
+                        <div className="card-top-row">
+                          <span className="card-badge-label">{item.isCustom ? "CUSTOM" : item.isShell && item.spotifyOwned ? "SPOTIFY-MADE" : "PLAYLIST"}</span>
+                          <div className="card-top-right-group" style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                            {isPlaylistPlayingNow && (
+                              <span className="vault-track-status-badge status-current">
+                                <span className={`equalizer-bars ${isPlaying ? "is-animating" : ""}`} aria-hidden="true">
+                                  <span className="eq-bar eq-bar-1"></span>
+                                  <span className="eq-bar eq-bar-2"></span>
+                                  <span className="eq-bar eq-bar-3"></span>
+                                </span>
+                                <span>Playing Now</span>
+                              </span>
+                            )}
+                            <div className="platform-badges">{item.platforms.join(" ")}</div>
+                          </div>
+                        </div>
+                        <h3>{item.name}</h3>
+                        <p className="card-subtext">{item.curator} • {item.count} Tracks</p>
                       </div>
-                      <h3>{item.name}</h3>
-                      <p className="card-subtext">{item.curator} • {item.count} Tracks</p>
+                      <div style={{ display: "flex", gap: "8px", marginTop: "12px", borderTop: "1px solid rgba(255,255,255,0.1)", paddingTop: "8px" }}>
+                        <button onClick={(e) => { e.stopPropagation(); setEditingPlaylist(item); setRenameValue(item.name); }} style={{ background: "none", border: "none", color: "#a1a1aa", cursor: "pointer", fontSize: "12px" }}>
+                          <i className="fa-solid fa-pen"></i> Rename
+                        </button>
+                        <button onClick={(e) => { e.stopPropagation(); setDeleteConfirmPlaylist(item); }} style={{ background: "none", border: "none", color: "#fca5a5", cursor: "pointer", fontSize: "12px", marginLeft: "auto" }}>
+                          <i className="fa-solid fa-trash"></i> Delete
+                        </button>
+                      </div>
                     </div>
-                    <div style={{ display: "flex", gap: "8px", marginTop: "12px", borderTop: "1px solid rgba(255,255,255,0.1)", paddingTop: "8px" }}>
-                      <button onClick={(e) => { e.stopPropagation(); setEditingPlaylist(item); setRenameValue(item.name); }} style={{ background: "none", border: "none", color: "#a1a1aa", cursor: "pointer", fontSize: "12px" }}>
-                        <i className="fa-solid fa-pen"></i> Rename
-                      </button>
-                      <button onClick={(e) => { e.stopPropagation(); setDeleteConfirmPlaylist(item); }} style={{ background: "none", border: "none", color: "#fca5a5", cursor: "pointer", fontSize: "12px", marginLeft: "auto" }}>
-                        <i className="fa-solid fa-trash"></i> Delete
-                      </button>
-                    </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>

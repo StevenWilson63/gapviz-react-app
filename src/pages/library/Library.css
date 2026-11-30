@@ -386,6 +386,11 @@
   color: #ff1a1a;
 }
 
+.library-card.playlist-card-playing-now {
+  border-color: #ff1a1a;
+  background-color: rgba(255, 26, 26, 0.08);
+}
+
 .card-top-row {
   display: flex;
   justify-content: space-between;
