@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useRef } from "react";
 import { usePlayer } from "../../context/PlayerContext";
-import { DJ_PERSONAS, fetchTrackCommentary } from "../../services/commentaryService";
+import { fetchTrackCommentary, getActiveDjPersona } from "../../services/commentaryService";
 import "./SoundBooth.css";
 
 const formatTime = (ms) => {
@@ -92,7 +92,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     queueMeta
   } = usePlayer();
 
-  const [selectedPersona, setSelectedPersona] = useState("curator");
+  const activePersona = getActiveDjPersona();
   const [assistantQuestion, setAssistantQuestion] = useState("");
   const [activeQuestion, setActiveQuestion] = useState("");
   const [commentaryFontSize, setCommentaryFontSize] = useState(15);
@@ -127,7 +127,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     }));
 
     fetchTrackCommentary(currentTrack, {
-      persona: selectedPersona,
+      persona: activePersona.id,
       question: activeQuestion,
       signal: controller.signal
     })
@@ -152,7 +152,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       });
 
     return () => controller.abort();
-  }, [isOpen, currentTrack, selectedPersona, activeQuestion]);
+  }, [isOpen, currentTrack, activePersona.id, activeQuestion]);
 
   if (!isOpen) return null;
 
@@ -220,9 +220,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       : repeatMode === "context"
       ? "Repeat: Queue / Playlist"
       : "Repeat: Off";
-
-  const currentPersonaObj =
-    DJ_PERSONAS.find((p) => p.id === selectedPersona) || DJ_PERSONAS[0];
 
   return (
     <div className="soundbooth-overlay">
@@ -401,32 +398,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         <span className="soundbooth-volume-value">{volumePercent}%</span>
       </div>
 
-      {/* DJ Persona Selector Strip */}
-      <div className="soundbooth-persona-bar" style={{ display: "flex", flexWrap: "wrap", gap: "6px", padding: "0 16px 10px" }}>
-        {DJ_PERSONAS.map((persona) => {
-          const isSelected = persona.id === selectedPersona;
-          return (
-            <button
-              key={persona.id}
-              type="button"
-              onClick={() => setSelectedPersona(persona.id)}
-              title={persona.tagline}
-              style={{
-                padding: "5px 10px",
-                borderRadius: "999px",
-                fontSize: "12px",
-                cursor: "pointer",
-                border: isSelected ? "1px solid #ff1a1a" : "1px solid rgba(255,255,255,0.18)",
-                backgroundColor: isSelected ? "rgba(255, 26, 26, 0.18)" : "rgba(255,255,255,0.04)",
-                color: isSelected ? "#ffffff" : "#b3b3b3"
-              }}
-            >
-              {persona.label}
-            </button>
-          );
-        })}
-      </div>
-
       {/* Live Commentary Card with HTML5 Canvas Teleprompter & Right-Click Suppression */}
       <div
         className="soundbooth-commentary-card user-select-none"
@@ -435,10 +406,10 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         <div className="soundbooth-commentary-header">
           <span className="soundbooth-story-label">
             <i className="fa-solid fa-comment-dots"></i>{" "}
-            {activeQuestion ? `DJ Reply · ${currentPersonaObj.label}` : `Story · ${currentPersonaObj.label}`}
+            {activeQuestion ? "DJ Reply" : "Story Behind The Song"}
           </span>
           <div className="commentary-controls-right">
-            <span className="soundbooth-host-tag">{currentPersonaObj.label}</span>
+            <span className="soundbooth-host-tag">{activePersona.label}</span>
             {activeQuestion && (
               <button
                 type="button"
@@ -468,8 +439,8 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
             type="text"
             value={assistantQuestion}
             onChange={(e) => setAssistantQuestion(e.target.value)}
-            placeholder={`Ask ${currentPersonaObj.label} about this track...`}
-            aria-label="Ask the DJ about this track"
+            placeholder="Ask about this track or artist..."
+            aria-label="Ask about this track or artist"
             style={{
               flex: 1,
               padding: "7px 10px",

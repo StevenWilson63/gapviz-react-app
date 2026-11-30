@@ -1,3 +1,4 @@
+
 // src/services/commentaryService.js
 
 const MUSICBRAINZ_USER_AGENT = "Gapviz/1.0 (contact@gapviz.app)";
@@ -7,31 +8,32 @@ const COMMENTARY_ENDPOINT =
     ? String(import.meta.env.VITE_COMMENTARY_API_URL).trim()
     : "";
 
+const DJ_PERSONA_STORAGE_KEY = "gapviz_dj_persona_v1";
 const commentaryCache = new Map();
 
 export const DJ_PERSONAS = [
   {
     id: "curator",
     label: "The Curator",
-    hostName: "DJ Rude Boy",
+    hostName: "The Curator",
     tagline: "Calm, intelligent liner notes"
   },
   {
     id: "cool_friend",
     label: "The Cool Friend",
-    hostName: "DJ Rude Boy",
+    hostName: "The Cool Friend",
     tagline: "Relaxed & conversational"
   },
   {
     id: "rock_jock",
     label: "The Rock Jock",
-    hostName: "DJ Rude Boy",
+    hostName: "The Rock Jock",
     tagline: "Punchy & high-energy"
   },
   {
     id: "late_night",
     label: "Late Night Spinner",
-    hostName: "DJ Rude Boy",
+    hostName: "Late Night Spinner",
     tagline: "Smooth & atmospheric"
   }
 ];
@@ -41,9 +43,15 @@ const PERSONA_MAP = DJ_PERSONAS.reduce((acc, p) => {
   return acc;
 }, {});
 
-const normalizePersona = (personaKey) => {
-  if (!personaKey) return PERSONA_MAP.curator;
-  const normalized = String(personaKey).toLowerCase().replace(/[\s-]+/g, "_");
+export const getActiveDjPersona = (explicitPersona) => {
+  const candidate =
+    explicitPersona ||
+    (typeof window !== "undefined" && window.localStorage
+      ? window.localStorage.getItem(DJ_PERSONA_STORAGE_KEY)
+      : null);
+
+  if (!candidate) return PERSONA_MAP.curator;
+  const normalized = String(candidate).toLowerCase().replace(/[\s-]+/g, "_");
   return PERSONA_MAP[normalized] || PERSONA_MAP.curator;
 };
 
@@ -243,7 +251,7 @@ export async function fetchTrackCommentary(track, options = {}) {
     };
   }
 
-  const persona = normalizePersona(options.persona);
+  const persona = getActiveDjPersona(options.persona);
   const question = typeof options.question === "string" ? options.question.trim() : "";
   const cacheKey = buildCacheKey(track, persona.id, question);
 
