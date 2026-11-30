@@ -683,46 +683,62 @@ export default function Library() {
       </div>
 
       {/* Dedicated Playing Now Playlist Strip (Between Search Bar & Tabs) */}
-      {playingNowPlaylist && (
-        <div
-          className="playing-now-spotlight-bar"
-          onClick={() => {
+      {playingNowPlaylist && (() => {
+        const isSpotlightOpen = selectedPlaylist?.id === playingNowPlaylist.id;
+        const handleToggleSpotlight = () => {
+          if (isSpotlightOpen) {
+            handleBackToPlaylists();
+          } else {
             setActiveTab("playlists");
             setSelectedAlbum(null);
             handleSelectPlaylist(playingNowPlaylist);
-          }}
-          role="button"
-          tabIndex={0}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" || e.key === " ") {
-              e.preventDefault();
-              setActiveTab("playlists");
-              setSelectedAlbum(null);
-              handleSelectPlaylist(playingNowPlaylist);
-            }
-          }}
-        >
-          <div className="playing-now-spotlight-left">
-            <span className="vault-track-status-badge status-current">
-              <span className={`equalizer-bars ${isPlaying ? "is-animating" : ""}`} aria-hidden="true">
-                <span className="eq-bar eq-bar-1"></span>
-                <span className="eq-bar eq-bar-2"></span>
-                <span className="eq-bar eq-bar-3"></span>
+          }
+        };
+
+        return (
+          <div
+            className="playing-now-spotlight-bar"
+            onClick={handleToggleSpotlight}
+            role="button"
+            tabIndex={0}
+            aria-expanded={isSpotlightOpen}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                handleToggleSpotlight();
+              }
+            }}
+          >
+            <div className="playing-now-spotlight-left">
+              <span className="vault-track-status-badge status-current">
+                <span className={`equalizer-bars ${isPlaying ? "is-animating" : ""}`} aria-hidden="true">
+                  <span className="eq-bar eq-bar-1"></span>
+                  <span className="eq-bar eq-bar-2"></span>
+                  <span className="eq-bar eq-bar-3"></span>
+                </span>
+                <span>Playing Now</span>
               </span>
-              <span>Playing Now</span>
-            </span>
-            <div className="playing-now-spotlight-meta">
-              <span className="playing-now-spotlight-name">{playingNowPlaylist.name}</span>
-              <span className="playing-now-spotlight-sub">
-                {playingNowPlaylist.curator} • {playingNowPlaylist.count} Tracks
-              </span>
+              <div className="playing-now-spotlight-meta">
+                <span className="playing-now-spotlight-name">{playingNowPlaylist.name}</span>
+                <span className="playing-now-spotlight-sub">
+                  {playingNowPlaylist.curator} • {playingNowPlaylist.count} Tracks
+                </span>
+              </div>
             </div>
+            <span className="playing-now-spotlight-cta">
+              {isSpotlightOpen ? (
+                <>
+                  Close Playlist <i className="fa-solid fa-chevron-up"></i>
+                </>
+              ) : (
+                <>
+                  Open Playlist <i className="fa-solid fa-chevron-right"></i>
+                </>
+              )}
+            </span>
           </div>
-          <span className="playing-now-spotlight-cta">
-            Open Playlist <i className="fa-solid fa-chevron-right"></i>
-          </span>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Tab Navigation */}
       <div className="library-tabs">
