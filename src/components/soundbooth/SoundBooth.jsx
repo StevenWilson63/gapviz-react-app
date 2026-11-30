@@ -112,7 +112,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     }
   }, [volume]);
 
-  // Reset custom question when switching to a different track
   useEffect(() => {
     setActiveQuestion("");
     setAssistantQuestion("");
@@ -439,7 +438,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
             {activeQuestion ? `DJ Reply · ${currentPersonaObj.label}` : `Story · ${currentPersonaObj.label}`}
           </span>
           <div className="commentary-controls-right">
-            <span className="soundbooth-host-tag">{currentPersonaObj.hostName}</span>
+            <span className="soundbooth-host-tag">{currentPersonaObj.label}</span>
             {activeQuestion && (
               <button
                 type="button"
