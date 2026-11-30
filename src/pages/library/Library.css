@@ -753,3 +753,64 @@
   background-color: #e01e2f;
   transform: translateY(0);
 }
+
+/* Dedicated Playing Now Playlist Strip (Between Search Bar & Tabs) */
+.playing-now-spotlight-bar {
+  background-color: #140b0c;
+  border: 2px solid #ff3344;
+  border-radius: 12px;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+  transition: background-color 0.18s ease, box-shadow 0.18s ease, transform 0.12s ease;
+}
+
+.playing-now-spotlight-bar:hover {
+  background-color: rgba(255, 51, 68, 0.14);
+  box-shadow: 0 0 0 3px rgba(255, 51, 68, 0.22);
+  transform: scale(0.995);
+}
+
+.playing-now-spotlight-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.playing-now-spotlight-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.playing-now-spotlight-name {
+  font-size: 14px;
+  font-weight: 700;
+  color: #ffffff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.playing-now-spotlight-sub {
+  font-size: 12px;
+  color: #a3a3a3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.playing-now-spotlight-cta {
+  font-size: 12px;
+  font-weight: 700;
+  color: #ff3344;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
