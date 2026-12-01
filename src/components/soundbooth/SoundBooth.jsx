@@ -14,7 +14,6 @@ const formatTime = (ms) => {
   return `${mins}:${secs}`;
 };
 
-// HTML5 Canvas Text Renderer Component for Script Anti-Copy Security
 function CanvasTeleprompter({ text, fontSize, lineHeightRatio = 1.5 }) {
   const canvasRef = useRef(null);
   const containerRef = useRef(null);
@@ -94,6 +93,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
   } = usePlayer();
 
   const [configEpoch, setConfigEpoch] = useState(0);
+  const [transitionTriggerId, setTransitionTriggerId] = useState(0);
   const [assistantQuestion, setAssistantQuestion] = useState("");
   const [activeQuestion, setActiveQuestion] = useState("");
   const [commentaryFontSize, setCommentaryFontSize] = useState(15);
@@ -114,9 +114,12 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       return false;
     }
   });
+
   const lastVolumeRef = useRef(volume > 0 ? volume : 0.8);
   const preDuckVolumeRef = useRef(null);
-  const lastAutoSpokenKeyRef = useRef("");
+  const prevTrackIdRef = useRef("");
+  const endTriggeredForTrackRef = useRef("");
+  const pendingAutoSpeakRef = useRef(false);
 
   useEffect(() => {
     const onConfigChanged = () => setConfigEpoch((prev) => prev + 1);
@@ -140,10 +143,34 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     }
   }, [volume]);
 
+  const trackIdentity = currentTrack?.trackKey || currentTrack?.id || currentTrack?.title || "";
+
+  // Detect song change & cue commentary for the new song
   useEffect(() => {
-    setActiveQuestion("");
-    setAssistantQuestion("");
-  }, [currentTrack?.trackKey, currentTrack?.id, currentTrack?.title]);
+    if (!trackIdentity) return;
+    if (prevTrackIdRef.current && prevTrackIdRef.current !== trackIdentity) {
+      setActiveQuestion("");
+      setAssistantQuestion("");
+      endTriggeredForTrackRef.current = "";
+      pendingAutoSpeakRef.current = true;
+      setTransitionTriggerId((n) => n + 1);
+    }
+    prevTrackIdRef.current = trackIdentity;
+  }, [trackIdentity]);
+
+  // Detect song finishing / reaching outro window and trigger commentary
+  useEffect(() => {
+    if (!trackIdentity || !durationMs || durationMs <= 1000) return;
+    const remainingMs = durationMs - positionMs;
+    const nearEnd = positionMs > 2000 && remainingMs <= 1200;
+    const endedWhilePaused = !isPlaying && positionMs > 2000 && remainingMs <= 2000;
+
+    if ((nearEnd || endedWhilePaused) && endTriggeredForTrackRef.current !== trackIdentity) {
+      endTriggeredForTrackRef.current = trackIdentity;
+      pendingAutoSpeakRef.current = true;
+      setTransitionTriggerId((n) => n + 1);
+    }
+  }, [trackIdentity, positionMs, durationMs, isPlaying]);
 
   useEffect(() => {
     if (!isOpen || !currentTrack) return undefined;
@@ -160,6 +187,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     fetchTrackCommentary(currentTrack, {
       persona: resolvedPersona.id,
       question: activeQuestion,
+      forceRefresh: transitionTriggerId > 0,
       signal: controller.signal
     })
       .then((result) => {
@@ -177,7 +205,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
             ? ` from ${currentTrack.album}`
             : "";
         setCommentaryState({
-          text: `"Spinning '${currentTrack.title}' by ${currentTrack.artist}${albumNote}. Cueing up liner notes and DJ story context for this track in SoundBooth."`,
+          text: `Spinning '${currentTrack.title}' by ${currentTrack.artist}${albumNote}.`,
           source: "MusicBrainz",
           personaLabel: resolvedPersona.label,
           loading: false
@@ -185,9 +213,8 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       });
 
     return () => controller.abort();
-  }, [isOpen, currentTrack, activeQuestion, configEpoch]);
+  }, [isOpen, currentTrack, activeQuestion, configEpoch, transitionTriggerId]);
 
-  // Speak with Tier 3 Music Bed Ducking (dips music volume to duckingLevel% while speaking)
   const speakWithDucking = useCallback(
     async (textToSpeak) => {
       if (!textToSpeak) return;
@@ -212,6 +239,19 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     [volume, isPlaying, setVolume]
   );
 
+  // Auto-speak when a song finishes or transitions and Auto-DJ is ON
+  useEffect(() => {
+    if (!autoSpeakEnabled || commentaryState.loading || !commentaryState.text) return;
+    if (!pendingAutoSpeakRef.current) return;
+    pendingAutoSpeakRef.current = false;
+
+    if (isOpen) {
+      speakWithDucking(commentaryState.text);
+    } else {
+      voiceService.speakCommentary(commentaryState.text);
+    }
+  }, [autoSpeakEnabled, commentaryState.loading, commentaryState.text, isOpen, speakWithDucking]);
+
   const handleToggleSpeak = useCallback(async () => {
     if (isDjSpeaking) {
       voiceService.stop();
@@ -234,19 +274,14 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       } catch {
         // Ignore storage errors
       }
-      if (!next) voiceService.stop();
+      if (next && commentaryState.text && !commentaryState.loading) {
+        speakWithDucking(commentaryState.text);
+      } else if (!next) {
+        voiceService.stop();
+      }
       return next;
     });
   };
-
-  useEffect(() => {
-    if (!isOpen || !autoSpeakEnabled || commentaryState.loading || !commentaryState.text) return;
-    const speakKey = `${currentTrack?.trackKey || currentTrack?.id || ""}::${commentaryState.text}`;
-    if (lastAutoSpokenKeyRef.current === speakKey) return;
-    lastAutoSpokenKeyRef.current = speakKey;
-
-    speakWithDucking(commentaryState.text);
-  }, [isOpen, autoSpeakEnabled, commentaryState.loading, commentaryState.text, currentTrack, speakWithDucking]);
 
   if (!isOpen) return null;
 
@@ -317,7 +352,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
 
   return (
     <div className="soundbooth-overlay">
-      {/* Top Header Deck */}
       <header className="soundbooth-header">
         <button className="soundbooth-icon-btn" onClick={onClose} title="Minimize Player">
           <i className="fa-solid fa-chevron-down"></i>
@@ -330,7 +364,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         </button>
       </header>
 
-      {/* Interactive Top Playlist Bar */}
       <div className="soundbooth-playlist-bar" onClick={() => setIsQueueOpen(true)}>
         <div className="playlist-bar-left">
           <span className="playlist-icon">🎵</span>
@@ -351,7 +384,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         </div>
       </div>
 
-      {/* Album Artwork & Metadata */}
       <div className="soundbooth-content">
         <img
           src={currentTrack.artworkUrl}
@@ -363,7 +395,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         <p className="soundbooth-album">Album: {currentTrack.album}</p>
       </div>
 
-      {/* Interactive Track Progress Scrubber Bar */}
       <div className="soundbooth-progress-container">
         <div className="soundbooth-progress-bar">
           <div
@@ -389,7 +420,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         </div>
       </div>
 
-      {/* Full Playback Controls */}
       <div className="soundbooth-playback-controls">
         <button
           type="button"
@@ -454,7 +484,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         </button>
       </div>
 
-      {/* SoundBooth Volume Control */}
       <div className="soundbooth-volume-box">
         <button
           type="button"
@@ -492,7 +521,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         <span className="soundbooth-volume-value">{volumePercent}%</span>
       </div>
 
-      {/* Live Commentary Card with HTML5 Canvas Teleprompter & Right-Click Suppression */}
       <div
         className="soundbooth-commentary-card user-select-none"
         onContextMenu={handleContextMenu}
@@ -535,7 +563,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
                 fontWeight: 600,
                 cursor: "pointer"
               }}
-              title="Automatically read commentary when a new track loads"
+              title="Automatically read commentary when a song ends or a new track loads"
             >
               <i className="fa-solid fa-radio"></i> Auto-DJ: {autoSpeakEnabled ? "ON" : "OFF"}
             </button>
@@ -558,10 +586,8 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
           </div>
         </div>
 
-        {/* HTML5 Canvas Teleprompter (No DOM Text Nodes) */}
         <CanvasTeleprompter text={commentaryState.text} fontSize={commentaryFontSize} />
 
-        {/* Interactive Smart Assistant Prompt */}
         <form
           onSubmit={handleAskSubmit}
           style={{ display: "flex", gap: "6px", marginTop: "10px" }}
@@ -598,7 +624,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
           </button>
         </form>
 
-        {/* Attribution Pill Box (Clean Source Name) */}
         <div className="commentary-attribution-wrapper">
           <span className="commentary-attribution-pill">
             {commentaryState.loading ? "Looking up notes..." : commentaryState.source}
@@ -606,13 +631,11 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         </div>
       </div>
 
-      {/* Gapviz Red Control Room Button */}
       <button type="button" className="soundbooth-control-room-btn" onClick={onOpenControlRoom}>
         <i className="fa-solid fa-sliders"></i>
         <span>🎛️ OPEN DJ CONTROL ROOM</span>
       </button>
 
-      {/* Slide-Up Playlist Queue Drawer */}
       {isQueueOpen && (
         <div className="soundbooth-queue-overlay">
           <div className="soundbooth-queue-drawer">

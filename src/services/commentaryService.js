@@ -10,7 +10,7 @@ const COMMENTARY_ENDPOINT =
 const DJ_PERSONA_STORAGE_KEY = "gapviz_dj_persona_v1";
 const DJ_CONFIG_STORAGE_KEY = "gapviz_dj_config_v1";
 const commentaryCache = new Map();
-const yearTriviaCache = new Map();
+const yearMusicCache = new Map();
 let shuffleCounter = 0;
 
 export const DJ_PERSONAS = [
@@ -72,7 +72,6 @@ export const resolvePersonaForTrack = (track, explicitPersona) => {
     return PERSONA_MAP[normalized] || PERSONA_MAP.curator;
   }
 
-  // Tier 2: Persona Shuffle across saved DJ lineup
   if (cfg.enablePersonaShuffle && Array.isArray(cfg.savedDjs) && cfg.savedDjs.length > 0) {
     const mode = cfg.shuffleMode || "Per Track";
     let picked = null;
@@ -183,6 +182,12 @@ const fetchMusicBrainzContext = async (title, artist, signal) => {
   }
 };
 
+const sanitizeExtract = (raw = "") =>
+  raw
+    .replace(/\bM{0,4}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})\b(?=\s+(is|was|were|in|the)\b)/g, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+
 const fetchWikipediaSummary = async (title, artist, signal) => {
   const candidates = [
     `${title} (${artist} song)`,
@@ -204,7 +209,7 @@ const fetchWikipediaSummary = async (title, artist, signal) => {
       if (!res.ok) continue;
       const data = await res.json();
       if (data?.type === "disambiguation") continue;
-      const extract = typeof data?.extract === "string" ? data.extract.trim() : "";
+      const extract = sanitizeExtract(typeof data?.extract === "string" ? data.extract : "");
       if (extract.length >= 40) {
         const sentences = extract.match(/[^.!?]+[.!?]+/g) || [extract];
         return {
@@ -222,12 +227,13 @@ const fetchWikipediaSummary = async (title, artist, signal) => {
   return null;
 };
 
-const fetchYearTimelineSnippet = async (year, signal) => {
+const fetchMusicYearNote = async (year, signal) => {
   if (!year || !/^\d{4}$/.test(String(year))) return null;
-  if (yearTriviaCache.has(year)) return yearTriviaCache.get(year);
+  if (yearMusicCache.has(year)) return yearMusicCache.get(year);
 
   try {
-    const url = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(String(year))}`;
+    const slug = encodeURIComponent(`${year}_in_music`);
+    const url = `https://en.wikipedia.org/api/rest_v1/page/summary/${slug}`;
     const res = await fetch(url, {
       signal,
       headers: {
@@ -237,12 +243,12 @@ const fetchYearTimelineSnippet = async (year, signal) => {
     });
     if (!res.ok) return null;
     const data = await res.json();
-    const extract = typeof data?.extract === "string" ? data.extract.trim() : "";
-    if (extract.length < 30) return null;
-    const sentences = extract.match(/[^.!?]+[.!?]+/g) || [extract];
-    const picked = sentences.length > 1 ? sentences[1].trim() : sentences[0].trim();
-    const formatted = `Also in ${year}: ${picked}`;
-    yearTriviaCache.set(year, formatted);
+    if (data?.type === "disambiguation") return null;
+    const clean = sanitizeExtract(typeof data?.extract === "string" ? data.extract : "");
+    if (clean.length < 30) return null;
+    const sentences = clean.match(/[^.!?]+[.!?]+/g) || [clean];
+    const formatted = `Music in ${year}: ${sentences[0].trim()}`;
+    yearMusicCache.set(year, formatted);
     return formatted;
   } catch {
     return null;
@@ -253,9 +259,9 @@ const shouldIncludeTimelineTrivia = (djConfig) => {
   if (!djConfig.enableTimelineTrivia) return false;
   const freq = Number(djConfig.timelineFrequency || 2);
   if (freq >= 4) return true;
-  if (freq === 3) return Math.random() < 0.75;
-  if (freq === 2) return Math.random() < 0.45;
-  return Math.random() < 0.2;
+  if (freq === 3) return Math.random() < 0.65;
+  if (freq === 2) return Math.random() < 0.35;
+  return Math.random() < 0.15;
 };
 
 const extractStatsAndDates = (text = "", mbContext, track) => {
@@ -265,7 +271,11 @@ const extractStatsAndDates = (text = "", mbContext, track) => {
 
   const statSentences = text
     .split(/(?<=[.!?])\s+/)
-    .filter((s) => /\b(\d+|chart|billboard|number[- ]one|no\.\s*\d|platinum|gold|million|certified|recorded|released|debuted)\b/i.test(s));
+    .filter((s) =>
+      /\b(\d+|chart|billboard|number[- ]one|no\.\s*\d|platinum|gold|million|certified|recorded|released|debuted|uk singles|top\s+\d+)\b/i.test(
+        s
+      )
+    );
 
   return {
     year,
@@ -289,7 +299,7 @@ const applyDeliveryFraming = (bodyText, track, persona, djConfig) => {
   } else if (vibe === "High Theatrical & Wry") {
     prefix = "Hold onto your headphones: ";
   } else if (vibe === "Pure Conversational" && formality !== "Professional") {
-    prefix = "You know what's great about this one? ";
+    prefix = "Here's a quick look at this one: ";
   }
 
   return `${prefix}${bodyText}`.trim();
@@ -339,7 +349,7 @@ const buildAssistantAnswer = (question, track, persona, mbContext, wikiContext, 
   return `"${title}" by ${artist} (${album}):${factLine}`;
 };
 
-const buildConfiguredCommentary = (track, persona, mbContext, wikiContext, timelineSnippet, djConfig) => {
+const buildConfiguredCommentary = (track, persona, mbContext, wikiContext, musicYearNote, djConfig) => {
   const title = track?.title || "this track";
   const artist = track?.artist || "this artist";
   const album =
@@ -371,7 +381,7 @@ const buildConfiguredCommentary = (track, persona, mbContext, wikiContext, timel
 
   if (focus === "Fact Expert") {
     const parts = [`Stats & Dates on "${title}" by ${artist}`];
-    if (stats.fullDate || stats.year) parts.push(`Release date/year: ${stats.fullDate || stats.year}`);
+    if (stats.fullDate || stats.year) parts.push(`Released: ${stats.fullDate || stats.year}`);
     if (album) parts.push(`Release/Album: ${album}`);
     if (stats.duration) parts.push(`Length: ${stats.duration}`);
     if (stats.statSnippet) {
@@ -398,7 +408,6 @@ const buildConfiguredCommentary = (track, persona, mbContext, wikiContext, timel
     coreText = `Superfan spotlight on ${artist}: ${detail}`;
     sourceLabel = wikiContext ? "Wikipedia" : mbContext ? "MusicBrainz" : "Superfan";
   } else {
-    // Storyteller
     if (track?.narrative) {
       coreText = String(track.narrative);
       sourceLabel = "Vault Notes";
@@ -416,8 +425,8 @@ const buildConfiguredCommentary = (track, persona, mbContext, wikiContext, timel
     }
   }
 
-  if (timelineSnippet && lengthMode !== "Quick Tag") {
-    coreText = `${coreText} ${timelineSnippet}`;
+  if (musicYearNote && lengthMode !== "Quick Tag") {
+    coreText = `${coreText} ${musicYearNote}`;
   }
 
   return {
@@ -496,9 +505,9 @@ export async function fetchTrackCommentary(track, options = {}) {
   }
 
   const stats = extractStatsAndDates(wikiContext?.fullSummary || "", mbContext, track);
-  let timelineSnippet = null;
+  let musicYearNote = null;
   if (!question && stats.year && shouldIncludeTimelineTrivia(djConfig)) {
-    timelineSnippet = await fetchYearTimelineSnippet(stats.year, signal);
+    musicYearNote = await fetchMusicYearNote(stats.year, signal);
   }
 
   const result = question
@@ -507,7 +516,7 @@ export async function fetchTrackCommentary(track, options = {}) {
         source: wikiContext ? "Wikipedia" : mbContext ? "MusicBrainz" : "DJ Assistant",
         persona: persona.id
       }
-    : buildConfiguredCommentary(track, persona, mbContext, wikiContext, timelineSnippet, djConfig);
+    : buildConfiguredCommentary(track, persona, mbContext, wikiContext, musicYearNote, djConfig);
 
   commentaryCache.set(cacheKey, result);
   return result;
