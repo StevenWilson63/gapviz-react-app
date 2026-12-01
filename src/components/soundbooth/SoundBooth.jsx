@@ -15,8 +15,8 @@ const formatTime = (ms) => {
 };
 
 const TIMING_MODES = ["End of Track", "Beginning of Track", "Bridge (End & Beginning)"];
-const PREP_WINDOW_MS = 30000; // Start generating commentary in the last 30 seconds of a track
-const BED_LEAD_IN_MS = 5000;  // Start ducked music bed ~5s before commentary ends
+const PREP_WINDOW_MS = 30000; // Start generating commentary in the last 30 seconds before track end
+const BED_LEAD_IN_MS = 5000;  // Bring music bed up in ducked mode ~5s before commentary ends
 const SKIP_DISMISS_STORAGE_KEY = "gapviz_hide_skip_warning_v1";
 
 function resolveEffectiveTiming(rawTiming, trackKey) {
@@ -114,8 +114,9 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
   } = usePlayer();
 
   const [configEpoch, setConfigEpoch] = useState(0);
-  const [slotPhase, setSlotPhase] = useState("intro");
-  const [prepReadyForTrack, setPrepReadyForTrack] = useState(false);
+  const [slotPhase, setSlotPhase] = useState("outro");
+  const [cueKey, setCueKey] = useState("");
+  const [commentaryReadyForCue, setCommentaryReadyForCue] = useState(false);
   const [skipSilenceActive, setSkipSilenceActive] = useState(false);
   const [hideSkipWarning, setHideSkipWarning] = useState(() => {
     try {
@@ -131,7 +132,8 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     text: "Waiting for the final 30 seconds of the track to build commentary...",
     source: "MusicBrainz",
     personaLabel: "The Curator",
-    loading: false
+    loading: false,
+    isRealCommentary: false
   });
   const [isQueueOpen, setIsQueueOpen] = useState(false);
   const [isScrubbing, setIsScrubbing] = useState(false);
@@ -152,8 +154,9 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
   const prevTrackIdRef = useRef("");
   const lastPlaybackStateRef = useRef({ trackId: "", posMs: 0, durMs: 0 });
   const prepTriggeredForTrackRef = useRef("");
-  const speakTriggeredForTrackRef = useRef("");
-  const pendingAutoSpeakRef = useRef(false);
+  const introTriggeredForTrackRef = useRef("");
+  const spokenCuesRef = useRef(new Set());
+  const pendingSpeakCueRef = useRef("");
   const sessionGenerationRef = useRef(0);
 
   const clearLeadInTimer = useCallback(() => {
@@ -192,15 +195,17 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
   const dumpCommentaryAndSilence = useCallback(
     async (showSkipNotice = true) => {
       sessionGenerationRef.current += 1;
-      pendingAutoSpeakRef.current = false;
+      pendingSpeakCueRef.current = "";
+      clearLeadInTimer();
       voiceService.stop();
       await restoreVolumeIfDucked();
+      setCommentaryReadyForCue(false);
 
       if (showSkipNotice) {
         setSkipSilenceActive(true);
       }
     },
-    [restoreVolumeIfDucked]
+    [clearLeadInTimer, restoreVolumeIfDucked]
   );
 
   useEffect(() => {
@@ -232,7 +237,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
   const trackIdentity = currentTrack?.trackKey || currentTrack?.id || currentTrack?.title || "";
   const effectiveDur = durationMs > 0 ? durationMs : currentTrack?.durationMs || 0;
 
-  // Keep latest playback snapshot for skip vs. natural-finish detection
   useEffect(() => {
     if (!trackIdentity) return;
     lastPlaybackStateRef.current = {
@@ -242,69 +246,67 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     };
   }, [trackIdentity, positionMs, effectiveDur]);
 
-  // Track change handler: detect whether user skipped early vs. natural song finish
+  // Track change handler: skip vs. natural transition + Bridge intro cue
   useEffect(() => {
     if (!trackIdentity) return;
     if (prevTrackIdRef.current && prevTrackIdRef.current !== trackIdentity) {
       const prev = lastPlaybackStateRef.current;
       const finishedNaturally =
-        prev.durMs > 2000 && prev.posMs > 2000 && prev.durMs - prev.posMs <= 2500;
+        prev.durMs > 2000 && prev.posMs > 2000 && prev.durMs - prev.posMs <= 3000;
 
       setActiveQuestion("");
       setAssistantQuestion("");
       prepTriggeredForTrackRef.current = "";
-      speakTriggeredForTrackRef.current = "";
-      setPrepReadyForTrack(false);
+      introTriggeredForTrackRef.current = "";
+      setCommentaryReadyForCue(false);
 
       if (!finishedNaturally) {
-        // User skipped track: dump commentary, stay silent, wait until last 30s of new track
         dumpCommentaryAndSilence(true);
       } else {
-        // Natural track transition: clear skip silence and prepare for next track's 30s window
         sessionGenerationRef.current += 1;
-        pendingAutoSpeakRef.current = false;
+        pendingSpeakCueRef.current = "";
         setSkipSilenceActive(false);
-        setSlotPhase("intro");
+
+        const mode = resolveEffectiveTiming(getSavedDjConfig().commentaryTiming, trackIdentity);
+        if (mode === "Beginning of Track" || mode === "Bridge (End & Beginning)") {
+          const nextCue = `${trackIdentity}:intro`;
+          introTriggeredForTrackRef.current = trackIdentity;
+          setSlotPhase("intro");
+          setCueKey(nextCue);
+          setCommentaryReadyForCue(true);
+          pendingSpeakCueRef.current = nextCue;
+        } else {
+          setSlotPhase("outro");
+          setCueKey("");
+        }
       }
     }
     prevTrackIdRef.current = trackIdentity;
   }, [trackIdentity, dumpCommentaryAndSilence]);
 
-  // 30-second pre-end window: start generating commentary in the last 30s before track finishes
+  // Last 30 seconds before track finishes: generate outro/bridge commentary
   useEffect(() => {
     if (!trackIdentity || !effectiveDur || effectiveDur <= PREP_WINDOW_MS) return;
     const remainingMs = effectiveDur - positionMs;
     const inFinalThirtySeconds = positionMs > 1000 && remainingMs > 0 && remainingMs <= PREP_WINDOW_MS;
-    const trackCompleted = positionMs > 1000 && remainingMs <= 1000;
+    const reachedEnd = positionMs > 1000 && remainingMs <= 1200;
 
-    if ((inFinalThirtySeconds || trackCompleted) && prepTriggeredForTrackRef.current !== trackIdentity) {
+    if ((inFinalThirtySeconds || reachedEnd) && prepTriggeredForTrackRef.current !== trackIdentity) {
       prepTriggeredForTrackRef.current = trackIdentity;
       setSkipSilenceActive(false);
-      setPrepReadyForTrack(true);
 
       const mode = resolveEffectiveTiming(getSavedDjConfig().commentaryTiming, trackIdentity);
-      setSlotPhase(mode === "Beginning of Track" ? "intro" : "outro");
+      const phase = mode === "Beginning of Track" ? "intro" : "outro";
+      const nextCue = `${trackIdentity}:${phase}`;
+
+      setSlotPhase(phase);
+      setCueKey(nextCue);
+      setCommentaryReadyForCue(true);
+      pendingSpeakCueRef.current = nextCue;
     }
   }, [trackIdentity, positionMs, effectiveDur]);
 
-  // Speak commentary once prepared and Auto-DJ is enabled (never while in skip-silence mode)
-  useEffect(() => {
-    if (!trackIdentity || !prepReadyForTrack || skipSilenceActive || !autoSpeakEnabled) return;
-    if (commentaryState.loading || !commentaryState.text) return;
-    if (speakTriggeredForTrackRef.current === trackIdentity) return;
-
-    speakTriggeredForTrackRef.current = trackIdentity;
-    pendingAutoSpeakRef.current = true;
-  }, [
-    trackIdentity,
-    prepReadyForTrack,
-    skipSilenceActive,
-    autoSpeakEnabled,
-    commentaryState.loading,
-    commentaryState.text
-  ]);
-
-  // Fetch commentary only once track enters its final 30 seconds (or user asks a question / manually triggers)
+  // Fetch commentary only when an active cue or user question is requested
   useEffect(() => {
     if (!isOpen || !currentTrack) return undefined;
 
@@ -317,12 +319,13 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
           : "Skipped track — no commentary available right now; staying silent and rebuilding commentary in the last 30 seconds of this track.",
         source: "Skip Guard",
         personaLabel: resolvedPersona.label,
-        loading: false
+        loading: false,
+        isRealCommentary: false
       });
       return undefined;
     }
 
-    if (!prepReadyForTrack && !activeQuestion) {
+    if (!commentaryReadyForCue && !activeQuestion) {
       const remainingSec = effectiveDur > 0 ? Math.max(0, Math.ceil((effectiveDur - positionMs) / 1000)) : null;
       setCommentaryState({
         text:
@@ -331,7 +334,8 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
             : "Waiting for the final 30 seconds before track end to generate commentary...",
         source: "30s Standby",
         personaLabel: resolvedPersona.label,
-        loading: false
+        loading: false,
+        isRealCommentary: false
       });
       return undefined;
     }
@@ -342,7 +346,8 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     setCommentaryState((prev) => ({
       ...prev,
       personaLabel: resolvedPersona.label,
-      loading: true
+      loading: true,
+      isRealCommentary: false
     }));
 
     fetchTrackCommentary(currentTrack, {
@@ -357,7 +362,8 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
           text: result.text,
           source: result.source || "MusicBrainz",
           personaLabel: resolvedPersona.label,
-          loading: false
+          loading: false,
+          isRealCommentary: true
         });
       })
       .catch((err) => {
@@ -370,7 +376,8 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
           text: `"${currentTrack.title}" by ${currentTrack.artist}${albumNote}.`,
           source: "MusicBrainz",
           personaLabel: resolvedPersona.label,
-          loading: false
+          loading: false,
+          isRealCommentary: true
         });
       });
 
@@ -381,7 +388,8 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     activeQuestion,
     configEpoch,
     slotPhase,
-    prepReadyForTrack,
+    cueKey,
+    commentaryReadyForCue,
     skipSilenceActive,
     hideSkipWarning,
     effectiveDur,
@@ -420,10 +428,19 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     [applyDuckedVolume, clearLeadInTimer, isPlaying, restoreVolumeIfDucked, togglePlay, volume]
   );
 
+  // Speak ONLY real commentary cues when Auto-DJ is ON (never skip/standby messages)
   useEffect(() => {
-    if (!autoSpeakEnabled || commentaryState.loading || !commentaryState.text) return;
-    if (!pendingAutoSpeakRef.current || skipSilenceActive) return;
-    pendingAutoSpeakRef.current = false;
+    if (!autoSpeakEnabled || skipSilenceActive || commentaryState.loading || !commentaryState.isRealCommentary || !commentaryState.text) {
+      return;
+    }
+
+    const activeCue = pendingSpeakCueRef.current;
+    if (!activeCue || activeCue !== cueKey || spokenCuesRef.current.has(activeCue)) {
+      return;
+    }
+
+    pendingSpeakCueRef.current = "";
+    spokenCuesRef.current.add(activeCue);
 
     const shouldStartNextSongBed = slotPhase === "intro" && !isPlaying;
     speakWithFiveSecondBedRamp(commentaryState.text, {
@@ -431,11 +448,13 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     });
   }, [
     autoSpeakEnabled,
+    skipSilenceActive,
     commentaryState.loading,
+    commentaryState.isRealCommentary,
     commentaryState.text,
+    cueKey,
     slotPhase,
     isPlaying,
-    skipSilenceActive,
     speakWithFiveSecondBedRamp
   ]);
 
@@ -445,9 +464,9 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       await restoreVolumeIfDucked();
       return;
     }
-    if (!commentaryState.text) return;
+    if (!commentaryState.text || !commentaryState.isRealCommentary) return;
     await speakWithFiveSecondBedRamp(commentaryState.text);
-  }, [isDjSpeaking, commentaryState.text, restoreVolumeIfDucked, speakWithFiveSecondBedRamp]);
+  }, [isDjSpeaking, commentaryState.text, commentaryState.isRealCommentary, restoreVolumeIfDucked, speakWithFiveSecondBedRamp]);
 
   const handleToggleAutoSpeak = () => {
     setAutoSpeakEnabled((prev) => {
@@ -458,7 +477,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         // Ignore storage errors
       }
       if (!next) {
-        pendingAutoSpeakRef.current = false;
+        pendingSpeakCueRef.current = "";
         voiceService.stop();
         restoreVolumeIfDucked();
       }
@@ -746,7 +765,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
             <button
               type="button"
               onClick={handleToggleSpeak}
-              disabled={commentaryState.loading || !commentaryState.text}
+              disabled={commentaryState.loading || !commentaryState.text || !commentaryState.isRealCommentary}
               style={{
                 background: isDjSpeaking ? "#ff1a1a" : "rgba(255, 26, 26, 0.14)",
                 border: "1px solid #ff1a1a",
@@ -755,7 +774,10 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
                 borderRadius: "999px",
                 fontSize: "11px",
                 fontWeight: 700,
-                cursor: commentaryState.loading || !commentaryState.text ? "not-allowed" : "pointer"
+                cursor:
+                  commentaryState.loading || !commentaryState.text || !commentaryState.isRealCommentary
+                    ? "not-allowed"
+                    : "pointer"
               }}
             >
               <i className={`fa-solid ${isDjSpeaking ? "fa-stop" : "fa-volume-high"}`}></i>{" "}
