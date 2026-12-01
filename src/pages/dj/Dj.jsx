@@ -2,6 +2,8 @@
 
 import React, { useState, useEffect } from "react";
 import MobileFooter from "../../components/mobile-footer/MobileFooter";
+import { voiceService } from "../../services/voiceService";
+import { usePlayer } from "../../context/PlayerContext";
 import "./Dj.css";
 
 const DJ_CONFIG_STORAGE_KEY = "gapviz_dj_config_v1";
@@ -14,20 +16,25 @@ const STYLE_TO_PERSONA_ID = {
   Late: "late_night"
 };
 
+const DEFAULT_SAVED_DJS = [
+  { id: "p1", name: "The Curator", style: "Curator", gender: "Male", language: "UK Scottish", isPreset: true },
+  { id: "p2", name: "The Cool Friend", style: "Cool", gender: "Male", language: "US West Coast", isPreset: true },
+  { id: "p3", name: "The Rock Jock", style: "Rock", gender: "Male", language: "UK Scottish", isPreset: true },
+  { id: "p4", name: "Late Night Spinner", style: "Late", gender: "Female", language: "US East Coast", isPreset: true },
+  { id: "u1", name: "DJ Rude Boy (My Setup)", style: "Rock", gender: "Male", language: "UK Scottish", isPreset: false }
+];
+
 export default function Dj() {
+  const { isPlaying } = usePlayer();
+
   // Navigation & Vault State
   const [activeTier, setActiveTier] = useState(1);
   const [isVaultOpen, setIsVaultOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState(null);
+  const [isHostSpeaking, setIsHostSpeaking] = useState(false);
 
-  // Saved DJ Profiles List (Mock Storage)
-  const [savedDjs, setSavedDjs] = useState([
-    { id: "p1", name: "The Curator", style: "Curator", gender: "Male", language: "UK Scottish", isPreset: true },
-    { id: "p2", name: "The Cool Friend", style: "Cool", gender: "Male", language: "US West Coast", isPreset: true },
-    { id: "p3", name: "The Rock Jock", style: "Rock", gender: "Male", language: "UK Scottish", isPreset: true },
-    { id: "p4", name: "Late Night Spinner", style: "Late", gender: "Female", language: "US East Coast", isPreset: true },
-    { id: "u1", name: "DJ Rude Boy (My Setup)", style: "Rock", gender: "Male", language: "UK Scottish", isPreset: false }
-  ]);
+  // Saved DJ Profiles List
+  const [savedDjs, setSavedDjs] = useState(DEFAULT_SAVED_DJS);
 
   // Active DJ Identity
   const [activeDjId, setActiveDjId] = useState("u1");
@@ -45,7 +52,7 @@ export default function Dj() {
   const [commentaryLength, setCommentaryLength] = useState("Standard Bridge");
   const [commentaryTiming, setCommentaryTiming] = useState("Bridge (End & Beginning)");
 
-  // Fine-Tuning Matrix (Tier 2 - Performance & Emotional Delivery Trait Additions)
+  // Fine-Tuning Matrix (Tier 2)
   const [voiceTone, setVoiceTone] = useState("Crisp");
   const [energyLevel, setEnergyLevel] = useState("Energetic");
   const [deliveryStyle, setDeliveryStyle] = useState("Rock DJ");
@@ -62,11 +69,16 @@ export default function Dj() {
   const [enableTimelineTrivia, setEnableTimelineTrivia] = useState(true);
   const [timelineFrequency, setTimelineFrequency] = useState(2);
 
-  // Studio Pro Controls (Tier 3 - B2B & Technophobe Suite)
+  // Studio Pro Controls (Tier 3)
   const [duckingLevel, setDuckingLevel] = useState(30);
   const [masterCompressor, setMasterCompressor] = useState("Broadcast Safe");
   const [studioAcoustics, setStudioAcoustics] = useState("Dead Studio (Dry)");
   const [vumeterActive, setVumeterActive] = useState(true);
+
+  useEffect(() => {
+    const unsub = voiceService.subscribe((speaking) => setIsHostSpeaking(speaking));
+    return () => unsub();
+  }, []);
 
   // Load saved DJ config on mount
   useEffect(() => {
@@ -74,6 +86,7 @@ export default function Dj() {
       const raw = localStorage.getItem(DJ_CONFIG_STORAGE_KEY);
       if (!raw) return;
       const cfg = JSON.parse(raw);
+      if (Array.isArray(cfg.savedDjs) && cfg.savedDjs.length > 0) setSavedDjs(cfg.savedDjs);
       if (cfg.activeDjId) setActiveDjId(cfg.activeDjId);
       if (cfg.customDjName) setCustomDjName(cfg.customDjName);
       if (cfg.selectedPersona) setSelectedPersona(cfg.selectedPersona);
@@ -106,13 +119,14 @@ export default function Dj() {
     }
   }, []);
 
-  // Persist DJ config & active persona whenever settings change
+  // Persist all Tier 1-3 DJ settings whenever updated
   useEffect(() => {
     try {
       const personaSlug = STYLE_TO_PERSONA_ID[selectedPersona] || "curator";
       localStorage.setItem(DJ_PERSONA_STORAGE_KEY, personaSlug);
 
       const payload = {
+        savedDjs,
         activeDjId,
         customDjName,
         selectedPersona,
@@ -143,10 +157,12 @@ export default function Dj() {
         vumeterActive
       };
       localStorage.setItem(DJ_CONFIG_STORAGE_KEY, JSON.stringify(payload));
+      window.dispatchEvent(new Event("gapviz:dj-config-changed"));
     } catch {
       // Ignore storage write errors
     }
   }, [
+    savedDjs,
     activeDjId,
     customDjName,
     selectedPersona,
@@ -176,7 +192,6 @@ export default function Dj() {
     vumeterActive
   ]);
 
-  // Handler for Tier 1 Persona Card Click (Auto-Syncs Tier 2 Delivery Style Default)
   const handlePersonaSelect = (personaKey) => {
     setSelectedPersona(personaKey);
     switch (personaKey) {
@@ -267,12 +282,13 @@ export default function Dj() {
   };
 
   const handlePlayPhoneticSample = () => {
-    triggerToast(`▶ Kokoro TTS: "Hey ${userName}, welcome back to Gapviz!"`);
-    if ("speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(`Hey ${userPhonetic || userName}, welcome back to Gapviz!`);
-      window.speechSynthesis.speak(utterance);
-    }
+    triggerToast(`▶ Voice Sample: "Hey ${userName}, welcome back to Gapviz!"`);
+    voiceService.speakCommentary(`Hey ${userPhonetic || userName}, welcome back to Gapviz!`);
+  };
+
+  const handleSoundDrop = (dropType, label) => {
+    triggerToast(`🔊 Playing: ${label}`);
+    voiceService.playStudioDrop(dropType);
   };
 
   return (
@@ -393,7 +409,7 @@ export default function Dj() {
           <div className="dj-card">
             <div className="dj-card-title">
               VOICE IDENTITY & COMMENTARY PREFERENCES
-              <span className="sync-badge">✓ Two-Way Account Sync</span>
+              <span className="sync-badge">✓ Live Tier 1–3 Sync</span>
             </div>
 
             <div className="form-group">
@@ -798,17 +814,35 @@ export default function Dj() {
               <div style={{ background: "#080808", padding: "10px", borderRadius: "8px", border: "1px solid #222" }}>
                 <div style={{ display: "flex", justifyContent: "space-between", fontSize: "10px", color: "#666", marginBottom: "4px" }}>
                   <span>CH 1 (MUSIC BED)</span>
-                  <span style={{ color: "#22c55e" }}>-12 dB (ACTIVE)</span>
+                  <span style={{ color: isPlaying ? "#22c55e" : "#a1a1aa" }}>
+                    {isPlaying ? (isHostSpeaking ? `DUCKED (${duckingLevel}%)` : "-12 dB (ACTIVE)") : "STANDBY"}
+                  </span>
                 </div>
                 <div style={{ height: "6px", background: "#1a1a1a", borderRadius: "3px", overflow: "hidden", marginBottom: "8px" }}>
-                  <div style={{ width: "72%", height: "100%", background: "linear-gradient(90deg, #22c55e, #eab308, #ef4444)" }}></div>
+                  <div
+                    style={{
+                      width: isPlaying ? (isHostSpeaking ? `${duckingLevel}%` : "74%") : "8%",
+                      height: "100%",
+                      background: "linear-gradient(90deg, #22c55e, #eab308, #ef4444)",
+                      transition: "width 0.25s ease"
+                    }}
+                  ></div>
                 </div>
                 <div style={{ display: "flex", justifyContent: "space-between", fontSize: "10px", color: "#666", marginBottom: "4px" }}>
-                  <span>CH 2 (KOKORO TTS HOST)</span>
-                  <span style={{ color: "#22c55e" }}>READY</span>
+                  <span>CH 2 (VOICE HOST)</span>
+                  <span style={{ color: isHostSpeaking ? "#ef4444" : "#22c55e" }}>
+                    {isHostSpeaking ? "ON AIR" : "READY"}
+                  </span>
                 </div>
                 <div style={{ height: "6px", background: "#1a1a1a", borderRadius: "3px", overflow: "hidden" }}>
-                  <div style={{ width: "45%", height: "100%", background: "#22c55e" }}></div>
+                  <div
+                    style={{
+                      width: isHostSpeaking ? "82%" : "18%",
+                      height: "100%",
+                      background: isHostSpeaking ? "#ef4444" : "#22c55e",
+                      transition: "width 0.2s ease"
+                    }}
+                  ></div>
                 </div>
               </div>
             )}
@@ -873,16 +907,16 @@ export default function Dj() {
           <div className="dj-card">
             <div className="dj-card-title">MANUAL STATION SOUND DROPS</div>
             <div className="soundboard-grid">
-              <button className="soundboard-btn" onClick={() => triggerToast("📢 Triggered: Airhorn Beat Drop")}>
+              <button className="soundboard-btn" onClick={() => handleSoundDrop("airhorn", "Airhorn Beat Drop")}>
                 ⚡ Airhorn Drop
               </button>
-              <button className="soundboard-btn" onClick={() => triggerToast("📻 Triggered: Vinyl Scratch")}>
+              <button className="soundboard-btn" onClick={() => handleSoundDrop("scratch", "Vinyl Scratch")}>
                 📻 Vinyl Scratch
               </button>
-              <button className="soundboard-btn" onClick={() => triggerToast("🎙️ Triggered: Gapviz Station ID")}>
+              <button className="soundboard-btn" onClick={() => handleSoundDrop("station_id", "Gapviz Station ID")}>
                 🎙️ Station ID Tag
               </button>
-              <button className="soundboard-btn" onClick={() => triggerToast("🎛️ Triggered: Radio Frequency Sweep")}>
+              <button className="soundboard-btn" onClick={() => handleSoundDrop("sweep", "Radio Frequency Sweep")}>
                 📻 Frequency Sweep
               </button>
             </div>

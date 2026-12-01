@@ -10,6 +10,8 @@ const COMMENTARY_ENDPOINT =
 const DJ_PERSONA_STORAGE_KEY = "gapviz_dj_persona_v1";
 const DJ_CONFIG_STORAGE_KEY = "gapviz_dj_config_v1";
 const commentaryCache = new Map();
+const yearTriviaCache = new Map();
+let shuffleCounter = 0;
 
 export const DJ_PERSONAS = [
   {
@@ -38,6 +40,13 @@ export const DJ_PERSONAS = [
   }
 ];
 
+const STYLE_TO_PERSONA_ID = {
+  Curator: "curator",
+  Cool: "cool_friend",
+  Rock: "rock_jock",
+  Late: "late_night"
+};
+
 const PERSONA_MAP = DJ_PERSONAS.reduce((acc, p) => {
   acc[p.id] = p;
   return acc;
@@ -55,19 +64,74 @@ export const getDjConfig = () => {
   }
 };
 
-export const getActiveDjPersona = (explicitPersona) => {
+export const resolvePersonaForTrack = (track, explicitPersona) => {
   const cfg = getDjConfig();
+
+  if (explicitPersona) {
+    const normalized = String(explicitPersona).toLowerCase().replace(/[\s-]+/g, "_");
+    return PERSONA_MAP[normalized] || PERSONA_MAP.curator;
+  }
+
+  // Tier 2: Persona Shuffle across saved DJ lineup
+  if (cfg.enablePersonaShuffle && Array.isArray(cfg.savedDjs) && cfg.savedDjs.length > 0) {
+    const mode = cfg.shuffleMode || "Per Track";
+    let picked = null;
+
+    if (mode === "Time of Day") {
+      const hour = new Date().getHours();
+      if (hour >= 21 || hour < 5) {
+        picked = cfg.savedDjs.find((d) => d.style === "Late");
+      } else if (hour >= 5 && hour < 12) {
+        picked = cfg.savedDjs.find((d) => d.style === "Curator");
+      } else if (hour >= 12 && hour < 17) {
+        picked = cfg.savedDjs.find((d) => d.style === "Cool");
+      } else {
+        picked = cfg.savedDjs.find((d) => d.style === "Rock");
+      }
+    } else if (mode === "Genre Shift") {
+      const seedText = `${track?.title || ""} ${track?.album || ""}`.toLowerCase();
+      if (/rock|guitar|live|metal|punk/.test(seedText)) {
+        picked = cfg.savedDjs.find((d) => d.style === "Rock");
+      } else if (/night|slow|soul|jazz|chill|acoustic/.test(seedText)) {
+        picked = cfg.savedDjs.find((d) => d.style === "Late");
+      } else {
+        picked = cfg.savedDjs[shuffleCounter % cfg.savedDjs.length];
+      }
+    } else {
+      picked = cfg.savedDjs[shuffleCounter % cfg.savedDjs.length];
+    }
+
+    shuffleCounter += 1;
+
+    if (picked) {
+      const slug = STYLE_TO_PERSONA_ID[picked.style] || "curator";
+      const basePersona = PERSONA_MAP[slug] || PERSONA_MAP.curator;
+      return {
+        ...basePersona,
+        label: picked.name || basePersona.label,
+        hostName: picked.name || basePersona.hostName
+      };
+    }
+  }
+
   const candidate =
-    explicitPersona ||
     cfg.personaSlug ||
     (typeof window !== "undefined" && window.localStorage
       ? window.localStorage.getItem(DJ_PERSONA_STORAGE_KEY)
       : null);
 
-  if (!candidate) return PERSONA_MAP.curator;
-  const normalized = String(candidate).toLowerCase().replace(/[\s-]+/g, "_");
-  return PERSONA_MAP[normalized] || PERSONA_MAP.curator;
+  const normalized = String(candidate || "curator").toLowerCase().replace(/[\s-]+/g, "_");
+  const base = PERSONA_MAP[normalized] || PERSONA_MAP.curator;
+  const displayLabel = cfg.customDjName ? `${cfg.customDjName} (${base.label})` : base.label;
+
+  return {
+    ...base,
+    label: displayLabel,
+    hostName: cfg.customDjName || base.hostName
+  };
 };
+
+export const getActiveDjPersona = (explicitPersona) => resolvePersonaForTrack(null, explicitPersona);
 
 const buildCacheKey = (track, personaId, question = "", djConfig = {}) => {
   const title = String(track?.title || "").trim().toLowerCase();
@@ -76,9 +140,11 @@ const buildCacheKey = (track, personaId, question = "", djConfig = {}) => {
   const q = String(question || "").trim().toLowerCase();
   const focus = String(djConfig.commentaryFocus || "Fact Expert").toLowerCase();
   const length = String(djConfig.commentaryLength || "Standard Bridge").toLowerCase();
-  const speed = String(djConfig.speakingSpeed || "Standard").toLowerCase();
-  const energy = String(djConfig.energyLevel || "Energetic").toLowerCase();
-  return `${personaId}::${focus}::${length}::${speed}::${energy}::${title}::${artist}::${album}::${q}`;
+  const timing = String(djConfig.commentaryTiming || "Bridge (End & Beginning)").toLowerCase();
+  const vibe = String(djConfig.performanceVibe || "Deep Storyteller").toLowerCase();
+  const formality = String(djConfig.formality || "Casual").toLowerCase();
+  const timeline = djConfig.enableTimelineTrivia ? `y_${djConfig.timelineFrequency || 2}` : "no_y";
+  return `${personaId}::${focus}::${length}::${timing}::${vibe}::${formality}::${timeline}::${title}::${artist}::${album}::${q}`;
 };
 
 const fetchMusicBrainzContext = async (title, artist, signal) => {
@@ -156,6 +222,42 @@ const fetchWikipediaSummary = async (title, artist, signal) => {
   return null;
 };
 
+const fetchYearTimelineSnippet = async (year, signal) => {
+  if (!year || !/^\d{4}$/.test(String(year))) return null;
+  if (yearTriviaCache.has(year)) return yearTriviaCache.get(year);
+
+  try {
+    const url = `https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(String(year))}`;
+    const res = await fetch(url, {
+      signal,
+      headers: {
+        Accept: "application/json",
+        "Api-User-Agent": WIKIPEDIA_USER_AGENT
+      }
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const extract = typeof data?.extract === "string" ? data.extract.trim() : "";
+    if (extract.length < 30) return null;
+    const sentences = extract.match(/[^.!?]+[.!?]+/g) || [extract];
+    const picked = sentences.length > 1 ? sentences[1].trim() : sentences[0].trim();
+    const formatted = `Also in ${year}: ${picked}`;
+    yearTriviaCache.set(year, formatted);
+    return formatted;
+  } catch {
+    return null;
+  }
+};
+
+const shouldIncludeTimelineTrivia = (djConfig) => {
+  if (!djConfig.enableTimelineTrivia) return false;
+  const freq = Number(djConfig.timelineFrequency || 2);
+  if (freq >= 4) return true;
+  if (freq === 3) return Math.random() < 0.75;
+  if (freq === 2) return Math.random() < 0.45;
+  return Math.random() < 0.2;
+};
+
 const extractStatsAndDates = (text = "", mbContext, track) => {
   const yearMatch = text.match(/\b(19[5-9]\d|20[0-2]\d)\b/);
   const mbYear = mbContext?.releaseDate ? mbContext.releaseDate.slice(0, 4) : null;
@@ -171,6 +273,26 @@ const extractStatsAndDates = (text = "", mbContext, track) => {
     duration: mbContext?.duration || track?.duration || null,
     statSnippet: statSentences.slice(0, 2).join(" ").trim()
   };
+};
+
+const applyDeliveryFraming = (bodyText, track, persona, djConfig) => {
+  const vibe = djConfig.performanceVibe || "Deep Storyteller";
+  const formality = djConfig.formality || "Casual";
+  const timing = djConfig.commentaryTiming || "Bridge (End & Beginning)";
+  const listenerName = djConfig.userName ? String(djConfig.userName).trim() : "";
+
+  let prefix = "";
+  if (timing === "Beginning of Track" && listenerName) {
+    prefix = formality === "Professional" ? `Good listening, ${listenerName}. ` : `Hey ${listenerName}, `;
+  } else if (timing === "End of Track") {
+    prefix = formality === "Professional" ? "Wrapping up that cut — " : "Coming off that one — ";
+  } else if (vibe === "High Theatrical & Wry") {
+    prefix = "Hold onto your headphones: ";
+  } else if (vibe === "Pure Conversational" && formality !== "Professional") {
+    prefix = "You know what's great about this one? ";
+  }
+
+  return `${prefix}${bodyText}`.trim();
 };
 
 const buildAssistantAnswer = (question, track, persona, mbContext, wikiContext, djConfig) => {
@@ -217,7 +339,7 @@ const buildAssistantAnswer = (question, track, persona, mbContext, wikiContext, 
   return `"${title}" by ${artist} (${album}):${factLine}`;
 };
 
-const buildFallbackCommentary = (track, persona, mbContext, wikiContext, djConfig) => {
+const buildConfiguredCommentary = (track, persona, mbContext, wikiContext, timelineSnippet, djConfig) => {
   const title = track?.title || "this track";
   const artist = track?.artist || "this artist";
   const album =
@@ -226,125 +348,81 @@ const buildFallbackCommentary = (track, persona, mbContext, wikiContext, djConfi
       : mbContext?.releaseTitle || null;
 
   const focus = djConfig.commentaryFocus || "Fact Expert";
-  const lengthMode = djConfig.commentaryLength || "Standard Bridge";
+  const rawLength = djConfig.commentaryLength || "Standard Bridge";
+  const lengthOptions = ["Quick Tag", "Standard Bridge", "Deep Dive Story"];
+  const lengthMode =
+    rawLength === "Random"
+      ? lengthOptions[Math.floor(Math.random() * lengthOptions.length)]
+      : rawLength;
+
   const stats = extractStatsAndDates(wikiContext?.fullSummary || "", mbContext, track);
 
-  // Quick Tag mode
   if (lengthMode === "Quick Tag") {
     const yearSuffix = stats.year ? ` (${stats.year})` : "";
     return {
-      text: `${persona.label} quick hit: "${title}" by ${artist}${yearSuffix}.`,
+      text: `${persona.hostName || persona.label}: "${title}" by ${artist}${yearSuffix}.`,
       source: mbContext ? "MusicBrainz" : "SoundBooth",
       persona: persona.id
     };
   }
 
-  // Fact Expert focus (Stats & Dates)
+  let coreText = "";
+  let sourceLabel = "SoundBooth";
+
   if (focus === "Fact Expert") {
-    const parts = [];
-    parts.push(`Stats & Dates on "${title}" by ${artist}`);
-    if (stats.fullDate || stats.year) {
-      parts.push(`Release date/year: ${stats.fullDate || stats.year}`);
-    }
-    if (album) {
-      parts.push(`Release/Album: ${album}`);
-    }
-    if (stats.duration) {
-      parts.push(`Length: ${stats.duration}`);
-    }
+    const parts = [`Stats & Dates on "${title}" by ${artist}`];
+    if (stats.fullDate || stats.year) parts.push(`Release date/year: ${stats.fullDate || stats.year}`);
+    if (album) parts.push(`Release/Album: ${album}`);
+    if (stats.duration) parts.push(`Length: ${stats.duration}`);
     if (stats.statSnippet) {
       parts.push(stats.statSnippet);
     } else if (wikiContext?.firstSentence) {
       parts.push(wikiContext.firstSentence);
     }
-
-    return {
-      text: `${parts.join(" • ")}.`,
-      source: stats.statSnippet || wikiContext ? "Wikipedia + MusicBrainz" : mbContext ? "MusicBrainz" : "Fact Expert",
-      persona: persona.id
-    };
-  }
-
-  // Other Tier 2 Commentary Focuses
-  if (focus === "Music Nerd") {
-    const detail = wikiContext?.twoSentences || `"${title}" by ${artist}${album ? ` from ${album}` : ""}.`;
-    return {
-      text: `Studio & arrangement notes for "${title}" (${artist}): ${detail}`,
-      source: wikiContext ? "Wikipedia" : mbContext ? "MusicBrainz" : "Music Nerd",
-      persona: persona.id
-    };
-  }
-
-  if (focus === "Pop Culture Host") {
+    coreText = `${parts.join(" • ")}.`;
+    sourceLabel = stats.statSnippet || wikiContext ? "Wikipedia + MusicBrainz" : mbContext ? "MusicBrainz" : "Fact Expert";
+  } else if (focus === "Music Nerd") {
+    const detail =
+      lengthMode === "Deep Dive Story" && wikiContext?.fullSummary
+        ? wikiContext.fullSummary
+        : wikiContext?.twoSentences || `"${title}" by ${artist}${album ? ` from ${album}` : ""}.`;
+    coreText = `Studio & arrangement notes for "${title}" (${artist}): ${detail}`;
+    sourceLabel = wikiContext ? "Wikipedia" : mbContext ? "MusicBrainz" : "Music Nerd";
+  } else if (focus === "Pop Culture Host") {
     const era = stats.year ? ` (${stats.year} era)` : "";
     const detail = wikiContext?.twoSentences || `Spinning "${title}" by ${artist}${album ? ` off ${album}` : ""}.`;
-    return {
-      text: `Pop culture snapshot${era} — ${detail}`,
-      source: wikiContext ? "Wikipedia" : mbContext ? "MusicBrainz" : "Pop Culture",
-      persona: persona.id
-    };
+    coreText = `Pop culture snapshot${era} — ${detail}`;
+    sourceLabel = wikiContext ? "Wikipedia" : mbContext ? "MusicBrainz" : "Pop Culture";
+  } else if (focus === "Superfan") {
+    const detail = wikiContext?.twoSentences || `An all-time favorite—"${title}" by ${artist}${album ? ` on ${album}` : ""}.`;
+    coreText = `Superfan spotlight on ${artist}: ${detail}`;
+    sourceLabel = wikiContext ? "Wikipedia" : mbContext ? "MusicBrainz" : "Superfan";
+  } else {
+    // Storyteller
+    if (track?.narrative) {
+      coreText = String(track.narrative);
+      sourceLabel = "Vault Notes";
+    } else if (wikiContext?.twoSentences) {
+      coreText =
+        lengthMode === "Deep Dive Story" && wikiContext.fullSummary
+          ? wikiContext.fullSummary
+          : wikiContext.twoSentences;
+      sourceLabel = "Wikipedia";
+    } else {
+      const yearPart = stats.year ? ` (${stats.year})` : "";
+      const albumPart = album ? ` from ${album}${yearPart}` : yearPart;
+      coreText = `Spinning "${title}" by ${artist}${albumPart}.`;
+      sourceLabel = mbContext ? "MusicBrainz" : "SoundBooth";
+    }
   }
 
-  if (focus === "Superfan") {
-    const detail = wikiContext?.twoSentences || `Love this one—"${title}" by ${artist}${album ? ` on ${album}` : ""} always hits.`;
-    return {
-      text: `Superfan spotlight on ${artist}: ${detail}`,
-      source: wikiContext ? "Wikipedia" : mbContext ? "MusicBrainz" : "Superfan",
-      persona: persona.id
-    };
-  }
-
-  // Storyteller (or Vault Notes fallback)
-  if (track?.narrative) {
-    return {
-      text: String(track.narrative),
-      source: "Vault Notes",
-      persona: persona.id
-    };
-  }
-
-  if (wikiContext?.twoSentences) {
-    const textBody =
-      lengthMode === "Deep Dive Story" && wikiContext.fullSummary
-        ? wikiContext.fullSummary
-        : wikiContext.twoSentences;
-    return {
-      text: textBody,
-      source: "Wikipedia",
-      persona: persona.id
-    };
-  }
-
-  const yearPart = stats.year ? ` (${stats.year})` : "";
-  const albumPart = album ? ` from ${album}${yearPart}` : yearPart;
-
-  if (persona.id === "rock_jock") {
-    return {
-      text: `Turn it up—"${title}" by ${artist}${albumPart} is locked into the booth.`,
-      source: mbContext ? "MusicBrainz" : "SoundBooth",
-      persona: persona.id
-    };
-  }
-
-  if (persona.id === "late_night") {
-    return {
-      text: `Drifting into "${title}" with ${artist}${albumPart}... settle in and enjoy the groove.`,
-      source: mbContext ? "MusicBrainz" : "SoundBooth",
-      persona: persona.id
-    };
-  }
-
-  if (persona.id === "cool_friend") {
-    return {
-      text: `Spinning "${title}" by ${artist}${albumPart}—one of those tracks that always earns its spot.`,
-      source: mbContext ? "MusicBrainz" : "SoundBooth",
-      persona: persona.id
-    };
+  if (timelineSnippet && lengthMode !== "Quick Tag") {
+    coreText = `${coreText} ${timelineSnippet}`;
   }
 
   return {
-    text: `Spinning "${title}" by ${artist}${albumPart}. Liner notes queued in SoundBooth.`,
-    source: mbContext ? "MusicBrainz" : "SoundBooth",
+    text: applyDeliveryFraming(coreText, track, persona, djConfig),
+    source: sourceLabel,
     persona: persona.id
   };
 };
@@ -359,11 +437,11 @@ export async function fetchTrackCommentary(track, options = {}) {
   }
 
   const djConfig = getDjConfig();
-  const persona = getActiveDjPersona(options.persona);
+  const persona = resolvePersonaForTrack(track, options.persona);
   const question = typeof options.question === "string" ? options.question.trim() : "";
   const cacheKey = buildCacheKey(track, persona.id, question, djConfig);
 
-  if (!options.forceRefresh && commentaryCache.has(cacheKey)) {
+  if (!options.forceRefresh && !djConfig.enablePersonaShuffle && commentaryCache.has(cacheKey)) {
     return commentaryCache.get(cacheKey);
   }
 
@@ -417,13 +495,19 @@ export async function fetchTrackCommentary(track, options = {}) {
     throw new DOMException("Aborted", "AbortError");
   }
 
+  const stats = extractStatsAndDates(wikiContext?.fullSummary || "", mbContext, track);
+  let timelineSnippet = null;
+  if (!question && stats.year && shouldIncludeTimelineTrivia(djConfig)) {
+    timelineSnippet = await fetchYearTimelineSnippet(stats.year, signal);
+  }
+
   const result = question
     ? {
         text: buildAssistantAnswer(question, track, persona, mbContext, wikiContext, djConfig),
         source: wikiContext ? "Wikipedia" : mbContext ? "MusicBrainz" : "DJ Assistant",
         persona: persona.id
       }
-    : buildFallbackCommentary(track, persona, mbContext, wikiContext, djConfig);
+    : buildConfiguredCommentary(track, persona, mbContext, wikiContext, timelineSnippet, djConfig);
 
   commentaryCache.set(cacheKey, result);
   return result;

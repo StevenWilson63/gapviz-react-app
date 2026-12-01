@@ -2,8 +2,8 @@
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { usePlayer } from "../../context/PlayerContext";
-import { fetchTrackCommentary, getActiveDjPersona } from "../../services/commentaryService";
-import { voiceService } from "../../services/voiceService";
+import { fetchTrackCommentary, resolvePersonaForTrack } from "../../services/commentaryService";
+import { voiceService, getSavedDjConfig } from "../../services/voiceService";
 import "./SoundBooth.css";
 
 const formatTime = (ms) => {
@@ -93,13 +93,14 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     queueMeta
   } = usePlayer();
 
-  const activePersona = getActiveDjPersona();
+  const [configEpoch, setConfigEpoch] = useState(0);
   const [assistantQuestion, setAssistantQuestion] = useState("");
   const [activeQuestion, setActiveQuestion] = useState("");
   const [commentaryFontSize, setCommentaryFontSize] = useState(15);
   const [commentaryState, setCommentaryState] = useState({
     text: "Cueing up liner notes and track context...",
     source: "MusicBrainz",
+    personaLabel: "The Curator",
     loading: false
   });
   const [isQueueOpen, setIsQueueOpen] = useState(false);
@@ -114,7 +115,14 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     }
   });
   const lastVolumeRef = useRef(volume > 0 ? volume : 0.8);
+  const preDuckVolumeRef = useRef(null);
   const lastAutoSpokenKeyRef = useRef("");
+
+  useEffect(() => {
+    const onConfigChanged = () => setConfigEpoch((prev) => prev + 1);
+    window.addEventListener("gapviz:dj-config-changed", onConfigChanged);
+    return () => window.removeEventListener("gapviz:dj-config-changed", onConfigChanged);
+  }, []);
 
   useEffect(() => {
     const unsubscribe = voiceService.subscribe((speaking) => {
@@ -127,7 +135,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
   }, []);
 
   useEffect(() => {
-    if (volume > 0) {
+    if (volume > 0 && preDuckVolumeRef.current === null) {
       lastVolumeRef.current = volume;
     }
   }, [volume]);
@@ -141,13 +149,16 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     if (!isOpen || !currentTrack) return undefined;
 
     const controller = new AbortController();
+    const resolvedPersona = resolvePersonaForTrack(currentTrack);
+
     setCommentaryState((prev) => ({
       ...prev,
+      personaLabel: resolvedPersona.label,
       loading: true
     }));
 
     fetchTrackCommentary(currentTrack, {
-      persona: activePersona.id,
+      persona: resolvedPersona.id,
       question: activeQuestion,
       signal: controller.signal
     })
@@ -155,6 +166,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         setCommentaryState({
           text: result.text,
           source: result.source || "MusicBrainz",
+          personaLabel: resolvedPersona.label,
           loading: false
         });
       })
@@ -167,33 +179,52 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         setCommentaryState({
           text: `"Spinning '${currentTrack.title}' by ${currentTrack.artist}${albumNote}. Cueing up liner notes and DJ story context for this track in SoundBooth."`,
           source: "MusicBrainz",
+          personaLabel: resolvedPersona.label,
           loading: false
         });
       });
 
     return () => controller.abort();
-  }, [isOpen, currentTrack, activePersona.id, activeQuestion]);
+  }, [isOpen, currentTrack, activeQuestion, configEpoch]);
+
+  // Speak with Tier 3 Music Bed Ducking (dips music volume to duckingLevel% while speaking)
+  const speakWithDucking = useCallback(
+    async (textToSpeak) => {
+      if (!textToSpeak) return;
+      const djCfg = getSavedDjConfig();
+      const dipPercent = typeof djCfg.duckingLevel === "number" ? djCfg.duckingLevel : 30;
+      const savedVol = volume > 0 ? volume : lastVolumeRef.current || 0.8;
+
+      if (isPlaying) {
+        preDuckVolumeRef.current = savedVol;
+        const duckedVol = Math.max(0.05, Math.min(savedVol, savedVol * (dipPercent / 100)));
+        await setVolume(duckedVol);
+      }
+
+      await voiceService.speakCommentary(textToSpeak);
+
+      if (preDuckVolumeRef.current !== null) {
+        const restoreVol = preDuckVolumeRef.current;
+        preDuckVolumeRef.current = null;
+        await setVolume(restoreVol);
+      }
+    },
+    [volume, isPlaying, setVolume]
+  );
 
   const handleToggleSpeak = useCallback(async () => {
     if (isDjSpeaking) {
       voiceService.stop();
+      if (preDuckVolumeRef.current !== null) {
+        const restoreVol = preDuckVolumeRef.current;
+        preDuckVolumeRef.current = null;
+        await setVolume(restoreVol);
+      }
       return;
     }
     if (!commentaryState.text) return;
-
-    const wasPlaying = isPlaying;
-    if (wasPlaying) {
-      await togglePlay();
-    }
-
-    await voiceService.speakCommentary(commentaryState.text, {
-      persona: activePersona.id
-    });
-
-    if (wasPlaying) {
-      await togglePlay();
-    }
-  }, [isDjSpeaking, commentaryState.text, isPlaying, togglePlay, activePersona.id]);
+    await speakWithDucking(commentaryState.text);
+  }, [isDjSpeaking, commentaryState.text, speakWithDucking, setVolume]);
 
   const handleToggleAutoSpeak = () => {
     setAutoSpeakEnabled((prev) => {
@@ -214,19 +245,8 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     if (lastAutoSpokenKeyRef.current === speakKey) return;
     lastAutoSpokenKeyRef.current = speakKey;
 
-    (async () => {
-      const wasPlaying = isPlaying;
-      if (wasPlaying) {
-        await togglePlay();
-      }
-      await voiceService.speakCommentary(commentaryState.text, {
-        persona: activePersona.id
-      });
-      if (wasPlaying) {
-        await togglePlay();
-      }
-    })();
-  }, [isOpen, autoSpeakEnabled, commentaryState.loading, commentaryState.text, currentTrack, isPlaying, togglePlay, activePersona.id]);
+    speakWithDucking(commentaryState.text);
+  }, [isOpen, autoSpeakEnabled, commentaryState.loading, commentaryState.text, currentTrack, speakWithDucking]);
 
   if (!isOpen) return null;
 
@@ -520,7 +540,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
               <i className="fa-solid fa-radio"></i> Auto-DJ: {autoSpeakEnabled ? "ON" : "OFF"}
             </button>
 
-            <span className="soundbooth-host-tag">{activePersona.label}</span>
+            <span className="soundbooth-host-tag">{commentaryState.personaLabel}</span>
             {activeQuestion && (
               <button
                 type="button"
