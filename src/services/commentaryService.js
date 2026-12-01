@@ -10,7 +10,7 @@ const COMMENTARY_ENDPOINT =
 const DJ_PERSONA_STORAGE_KEY = "gapviz_dj_persona_v1";
 const DJ_CONFIG_STORAGE_KEY = "gapviz_dj_config_v1";
 const commentaryCache = new Map();
-const yearMusicCache = new Map();
+const yearFactCache = new Map();
 let shuffleCounter = 0;
 
 export const DJ_PERSONAS = [
@@ -215,6 +215,7 @@ const fetchWikipediaSummary = async (title, artist, signal) => {
         return {
           fullSummary: extract,
           firstSentence: sentences[0]?.trim() || extract,
+          secondSentence: sentences[1]?.trim() || sentences[0]?.trim() || extract,
           twoSentences: sentences.slice(0, 2).join(" ").trim(),
           source: "Wikipedia"
         };
@@ -227,9 +228,9 @@ const fetchWikipediaSummary = async (title, artist, signal) => {
   return null;
 };
 
-const fetchMusicYearNote = async (year, signal) => {
+const fetchAlsoInThisYearFact = async (year, signal) => {
   if (!year || !/^\d{4}$/.test(String(year))) return null;
-  if (yearMusicCache.has(year)) return yearMusicCache.get(year);
+  if (yearFactCache.has(year)) return yearFactCache.get(year);
 
   try {
     const slug = encodeURIComponent(`${year}_in_music`);
@@ -245,10 +246,11 @@ const fetchMusicYearNote = async (year, signal) => {
     const data = await res.json();
     if (data?.type === "disambiguation") return null;
     const clean = sanitizeExtract(typeof data?.extract === "string" ? data.extract : "");
-    if (clean.length < 30) return null;
+    if (clean.length < 25) return null;
     const sentences = clean.match(/[^.!?]+[.!?]+/g) || [clean];
-    const formatted = `Music in ${year}: ${sentences[0].trim()}`;
-    yearMusicCache.set(year, formatted);
+    const factSentence = sentences[0].trim().replace(/\.$/, "");
+    const formatted = `Also in this year... ${factSentence}.`;
+    yearFactCache.set(year, formatted);
     return formatted;
   } catch {
     return null;
@@ -259,9 +261,9 @@ const shouldIncludeTimelineTrivia = (djConfig) => {
   if (!djConfig.enableTimelineTrivia) return false;
   const freq = Number(djConfig.timelineFrequency || 2);
   if (freq >= 4) return true;
-  if (freq === 3) return Math.random() < 0.65;
-  if (freq === 2) return Math.random() < 0.35;
-  return Math.random() < 0.15;
+  if (freq === 3) return Math.random() < 0.75;
+  if (freq === 2) return Math.random() < 0.5;
+  return Math.random() < 0.25;
 };
 
 const extractStatsAndDates = (text = "", mbContext, track) => {
@@ -285,24 +287,27 @@ const extractStatsAndDates = (text = "", mbContext, track) => {
   };
 };
 
-const applySlotAndStyleFraming = (bodyText, track, djConfig, slotPhase = "intro") => {
-  const vibe = djConfig.performanceVibe || "Deep Storyteller";
+const applyPersonaAndSlotFraming = (bodyText, persona, djConfig, slotPhase = "intro") => {
   const formality = djConfig.formality || "Casual";
   const listenerName = djConfig.userName ? String(djConfig.userName).trim() : "";
 
   let prefix = "";
   if (slotPhase === "outro") {
-    prefix = formality === "Professional" ? "As that wraps up — " : "Heading out of that one — ";
-  } else if (slotPhase === "intro" && listenerName) {
-    prefix = formality === "Professional" ? `Up next for ${listenerName}: ` : `Coming in for ${listenerName}: `;
-  } else if (vibe === "High Theatrical & Wry") {
-    prefix = "Queue the dramatic pause: ";
+    prefix = formality === "Professional" ? "Wrapping up that cut — " : "Coming out of that one — ";
+  } else if (persona.id === "rock_jock") {
+    prefix = "Turn it up — ";
+  } else if (persona.id === "late_night") {
+    prefix = "After hours — ";
+  } else if (persona.id === "cool_friend") {
+    prefix = listenerName ? `Hey ${listenerName}, ` : "";
+  } else if (persona.id === "curator") {
+    prefix = "";
   }
 
   return `${prefix}${bodyText}`.trim();
 };
 
-const buildAssistantAnswer = (question, track, mbContext, wikiContext, djConfig) => {
+const buildAssistantAnswer = (question, track, persona, mbContext, wikiContext, djConfig) => {
   const qLower = String(question || "").toLowerCase();
   const title = track?.title || "this track";
   const artist = track?.artist || "this artist";
@@ -331,10 +336,10 @@ const buildAssistantAnswer = (question, track, mbContext, wikiContext, djConfig)
     return `"${title}" by ${artist} — release year ${stats.year || "N/A"}, album "${album}"${stats.duration ? `, runtime ${stats.duration}` : ""}.${statBit}`;
   }
 
-  return `"${title}" by ${artist} (${album}):${factLine}`;
+  return applyPersonaAndSlotFraming(`"${title}" by ${artist} (${album}):${factLine}`, persona, djConfig);
 };
 
-const buildConfiguredCommentary = (track, mbContext, wikiContext, musicYearNote, djConfig, slotPhase) => {
+const buildConfiguredCommentary = (track, persona, mbContext, wikiContext, alsoInThisYearFact, djConfig, slotPhase) => {
   const title = track?.title || "this track";
   const artist = track?.artist || "this artist";
   const album =
@@ -385,7 +390,8 @@ const buildConfiguredCommentary = (track, mbContext, wikiContext, musicYearNote,
     const detail =
       lengthMode === "Deep Dive Story" && wikiContext?.fullSummary
         ? wikiContext.fullSummary
-        : wikiContext?.twoSentences ||
+        : wikiContext?.secondSentence ||
+          wikiContext?.twoSentences ||
           `"${title}" by ${artist}${album ? ` on ${album}` : ""}${stats.year ? ` (${stats.year})` : ""}.`;
     coreText = `Arrangement & recording notes: ${detail}`;
     sourceLabel = wikiContext ? "Wikipedia" : mbContext ? "MusicBrainz" : "Music Nerd";
@@ -397,7 +403,9 @@ const buildConfiguredCommentary = (track, mbContext, wikiContext, musicYearNote,
     sourceLabel = wikiContext ? "Wikipedia" : mbContext ? "MusicBrainz" : "Pop Culture";
   } else if (focus === "Superfan") {
     const detail =
-      wikiContext?.twoSentences || `"${title}" by ${artist}${album ? ` on ${album}` : ""}.`;
+      wikiContext?.secondSentence ||
+      wikiContext?.twoSentences ||
+      `"${title}" by ${artist}${album ? ` on ${album}` : ""}.`;
     coreText = detail;
     sourceLabel = wikiContext ? "Wikipedia" : mbContext ? "MusicBrainz" : "Superfan";
   } else {
@@ -408,6 +416,8 @@ const buildConfiguredCommentary = (track, mbContext, wikiContext, musicYearNote,
       coreText =
         lengthMode === "Deep Dive Story" && wikiContext.fullSummary
           ? wikiContext.fullSummary
+          : persona.id === "cool_friend" || persona.id === "late_night"
+          ? wikiContext.secondSentence
           : wikiContext.twoSentences;
       sourceLabel = "Wikipedia";
     } else {
@@ -418,12 +428,12 @@ const buildConfiguredCommentary = (track, mbContext, wikiContext, musicYearNote,
     }
   }
 
-  if (musicYearNote && lengthMode !== "Quick Tag") {
-    coreText = `${coreText} ${musicYearNote}`;
+  if (alsoInThisYearFact && lengthMode !== "Quick Tag") {
+    coreText = `${coreText} ${alsoInThisYearFact}`;
   }
 
   return {
-    text: applySlotAndStyleFraming(coreText, track, djConfig, slotPhase),
+    text: applyPersonaAndSlotFraming(coreText, persona, djConfig, slotPhase),
     source: sourceLabel
   };
 };
@@ -443,7 +453,12 @@ export async function fetchTrackCommentary(track, options = {}) {
   const question = typeof options.question === "string" ? options.question.trim() : "";
   const cacheKey = buildCacheKey(track, persona.id, question, djConfig, slotPhase);
 
-  if (!options.forceRefresh && !djConfig.enablePersonaShuffle && commentaryCache.has(cacheKey)) {
+  if (
+    !options.forceRefresh &&
+    !options.persona &&
+    !djConfig.enablePersonaShuffle &&
+    commentaryCache.has(cacheKey)
+  ) {
     const cached = commentaryCache.get(cacheKey);
     return { ...cached, persona: persona.id };
   }
@@ -500,17 +515,17 @@ export async function fetchTrackCommentary(track, options = {}) {
   }
 
   const stats = extractStatsAndDates(wikiContext?.fullSummary || "", mbContext, track);
-  let musicYearNote = null;
+  let alsoInThisYearFact = null;
   if (!question && stats.year && shouldIncludeTimelineTrivia(djConfig)) {
-    musicYearNote = await fetchMusicYearNote(stats.year, signal);
+    alsoInThisYearFact = await fetchAlsoInThisYearFact(stats.year, signal);
   }
 
   const built = question
     ? {
-        text: buildAssistantAnswer(question, track, mbContext, wikiContext, djConfig),
+        text: buildAssistantAnswer(question, track, persona, mbContext, wikiContext, djConfig),
         source: wikiContext ? "Wikipedia" : mbContext ? "MusicBrainz" : "DJ Assistant"
       }
-    : buildConfiguredCommentary(track, mbContext, wikiContext, musicYearNote, djConfig, slotPhase);
+    : buildConfiguredCommentary(track, persona, mbContext, wikiContext, alsoInThisYearFact, djConfig, slotPhase);
 
   const result = {
     ...built,
