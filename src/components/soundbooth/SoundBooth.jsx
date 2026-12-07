@@ -17,7 +17,7 @@ const formatTime = (ms) => {
 const TIMING_MODES = ["End of Track", "Beginning of Track", "Bridge (Both Outro & Intro)"];
 const PREP_WINDOW_MS = 30000; // Final 30s build window before track end
 const OUTRO_DUCK_WINDOW_MS = 5000; // ~5s before track ends: duck music and start outro speech
-const BETWEEN_SEGMENTS_PAUSE_MS = 550; // Brief breath between outro and intro
+const BETWEEN_SEGMENTS_PAUSE_MS = 650; // Brief breath between outro and intro
 const POST_SPEECH_FADE_IN_MS = 1000; // Fade into full volume within ~1s of DJ finishing speech
 const SKIP_DISMISS_STORAGE_KEY = "gapviz_hide_skip_warning_v1";
 
@@ -164,6 +164,8 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
   const waitingForBridgeIntroTrackRef = useRef(false);
   const pendingBridgeIntroTrackRef = useRef(null);
   const isHoldingIntroPauseRef = useRef(false);
+  const outroSpeakingRef = useRef(false);
+  const activeSpeechPromiseRef = useRef(Promise.resolve());
   const prevTrackIdRef = useRef("");
   const lastPlaybackStateRef = useRef({ trackId: "", posMs: 0, durMs: 0 });
   const prepTriggeredForTrackRef = useRef("");
@@ -219,7 +221,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
 
   const restoreAudioNow = useCallback(
     async (force = false) => {
-      if (!force && isFadingInRef.current) return;
+      if (!force && (isFadingInRef.current || outroSpeakingRef.current)) return;
       stopFadeInterval();
       isHoldingIntroPauseRef.current = false;
       waitingForBridgeIntroTrackRef.current = false;
@@ -277,6 +279,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
   const dumpCommentaryAndSilence = useCallback(
     async (showSkipNotice = true) => {
       sessionGenerationRef.current += 1;
+      outroSpeakingRef.current = false;
       waitingForBridgeIntroTrackRef.current = false;
       pendingBridgeIntroTrackRef.current = null;
       voiceService.stop();
@@ -302,6 +305,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       setIsDjSpeaking(speaking);
       if (
         !speaking &&
+        !outroSpeakingRef.current &&
         !isHoldingIntroPauseRef.current &&
         !waitingForBridgeIntroTrackRef.current &&
         !isFadingInRef.current
@@ -536,28 +540,42 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       if (!textToSpeak) return;
       const genAtStart = sessionGenerationRef.current;
 
-      await duckAudioNow();
-
-      if (isIntro) {
-        isHoldingIntroPauseRef.current = true;
-        setIsPlaying(false);
+      if (!isIntro) {
+        outroSpeakingRef.current = true;
       }
 
-      try {
-        await voiceService.speakCommentary(textToSpeak);
-      } finally {
-        if (genAtStart === sessionGenerationRef.current) {
-          if (hasBridgeIntroAfter) {
-            // Brief natural station breath between outro and intro
-            await sleepMs(BETWEEN_SEGMENTS_PAUSE_MS);
-          } else if (isIntro) {
-            // Once intro speech finishes, fade into full volume within ~1s
-            await fadeIntoFullVolumeAfterSpeech(genAtStart, POST_SPEECH_FADE_IN_MS);
-          } else {
-            await restoreAudioNow(false);
+      const runSegment = async () => {
+        if (genAtStart !== sessionGenerationRef.current) return;
+        await duckAudioNow();
+
+        if (isIntro) {
+          isHoldingIntroPauseRef.current = true;
+          setIsPlaying(false);
+        }
+
+        try {
+          await voiceService.speakCommentary(textToSpeak);
+        } finally {
+          if (!isIntro) {
+            outroSpeakingRef.current = false;
+          }
+          if (genAtStart === sessionGenerationRef.current) {
+            if (hasBridgeIntroAfter) {
+              await sleepMs(BETWEEN_SEGMENTS_PAUSE_MS);
+            } else if (isIntro) {
+              await fadeIntoFullVolumeAfterSpeech(genAtStart, POST_SPEECH_FADE_IN_MS);
+            } else if (!outroSpeakingRef.current) {
+              await restoreAudioNow(false);
+            }
           }
         }
-      }
+      };
+
+      const chainedPromise = activeSpeechPromiseRef.current
+        .catch(() => {})
+        .then(runSegment);
+      activeSpeechPromiseRef.current = chainedPromise;
+      return chainedPromise;
     },
     [duckAudioNow, fadeIntoFullVolumeAfterSpeech, restoreAudioNow, setIsPlaying]
   );
@@ -594,7 +612,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     speakCommentarySegment
   ]);
 
-  // Speak intro once the incoming track's intro commentary is ready
+  // Speak intro only after any outro speech finishes and the incoming track's intro commentary is ready
   useEffect(() => {
     if (
       !autoSpeakEnabled ||
