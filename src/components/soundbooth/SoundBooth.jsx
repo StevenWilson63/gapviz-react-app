@@ -316,13 +316,15 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     };
   }, [trackIdentity, positionMs, effectiveDur]);
 
-  // Track change: pause incoming track while intro commentary plays, or reset if skipped
+  // Track change: build & speak intro commentary on natural transition into Bridge / Beginning of Track
   useEffect(() => {
     if (!trackIdentity) return;
     if (prevTrackIdRef.current && prevTrackIdRef.current !== trackIdentity) {
       const prev = lastPlaybackStateRef.current;
+      const hadOutroTriggeredOnPrev = outroTriggeredForTrackRef.current === prevTrackIdRef.current;
       const finishedNaturally =
-        prev.durMs > 2000 && prev.posMs > 2000 && prev.durMs - prev.posMs <= OUTRO_DUCK_WINDOW_MS + 3000;
+        hadOutroTriggeredOnPrev ||
+        (prev.durMs > 2000 && prev.posMs > 2000 && prev.durMs - prev.posMs <= 6500);
 
       setActiveQuestion("");
       setAssistantQuestion("");
@@ -331,8 +333,10 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
 
       const mode = resolveEffectiveTiming(getSavedDjConfig().commentaryTiming, trackIdentity);
       const shouldDeliverIntro =
-        waitingForBridgeIntroTrackRef.current ||
-        (finishedNaturally && mode === "Bridge (Both Outro & Intro)");
+        finishedNaturally &&
+        (waitingForBridgeIntroTrackRef.current ||
+          mode === "Bridge (Both Outro & Intro)" ||
+          mode === "Beginning of Track");
 
       if (shouldDeliverIntro) {
         waitingForBridgeIntroTrackRef.current = false;
