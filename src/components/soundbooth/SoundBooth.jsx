@@ -15,9 +15,9 @@ const formatTime = (ms) => {
 };
 
 const TIMING_MODES = ["End of Track", "Beginning of Track", "Bridge (Both Outro & Intro)"];
-const PREP_WINDOW_MS = 30000; // Final 30 seconds build window before track end
-const OUTRO_DUCK_WINDOW_MS = 5000; // Duck outgoing track ~5s before song ends
-const INTRO_FADE_IN_MS = 3000; // Start fading next track in during last 3s of intro commentary
+const PREP_WINDOW_MS = 30000; // Final 30s build window before track end
+const OUTRO_DUCK_WINDOW_MS = 5000; // ~5s before track ends: duck music and start outro speech
+const INTRO_FADE_IN_MS = 3000; // Final ~3s of intro speech: start fading next track in
 const SKIP_DISMISS_STORAGE_KEY = "gapviz_hide_skip_warning_v1";
 
 function normalizeTimingMode(rawTiming) {
@@ -156,19 +156,18 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     }
   });
 
-  const lastVolumeRef = useRef(volume > 0 ? volume : 0.8);
-  const preDuckVolumeRef = useRef(null);
+  const savedUserVolumeRef = useRef(volume > 0 ? volume : 0.8);
   const isDuckingRef = useRef(false);
   const fadeIntervalRef = useRef(null);
   const fadeInTimerRef = useRef(null);
-  const bridgeQueueRef = useRef([]);
-  const isBridgingRef = useRef(false);
-  const holdingNextTrackPausedRef = useRef(false);
+  const holdPauseIntervalRef = useRef(null);
+  const pendingBridgeIntroRef = useRef(null); // { track, cue }
+  const isInIntroPhaseRef = useRef(false);
   const isPlayingRef = useRef(isPlaying);
   const prevTrackIdRef = useRef("");
   const lastPlaybackStateRef = useRef({ trackId: "", posMs: 0, durMs: 0 });
   const prepTriggeredForTrackRef = useRef("");
-  const handoffTriggeredForTrackRef = useRef("");
+  const outroTriggeredForTrackRef = useRef("");
   const spokenCuesRef = useRef(new Set());
   const sessionGenerationRef = useRef(0);
 
@@ -176,20 +175,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     isPlayingRef.current = isPlaying;
   }, [isPlaying]);
 
-  const ensureTrackResumed = useCallback(() => {
-    if (!isPlayingRef.current) {
-      togglePlay();
-    }
-  }, [togglePlay]);
-
-  const ensureTrackPausedForIntro = useCallback(() => {
-    if (isPlayingRef.current) {
-      holdingNextTrackPausedRef.current = true;
-      togglePlay();
-    }
-  }, [togglePlay]);
-
-  const clearFadeTimers = useCallback(() => {
+  const clearTimers = useCallback(() => {
     if (fadeInTimerRef.current) {
       clearTimeout(fadeInTimerRef.current);
       fadeInTimerRef.current = null;
@@ -198,64 +184,91 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       clearInterval(fadeIntervalRef.current);
       fadeIntervalRef.current = null;
     }
+    if (holdPauseIntervalRef.current) {
+      clearInterval(holdPauseIntervalRef.current);
+      holdPauseIntervalRef.current = null;
+    }
   }, []);
 
-  const getTargetNormalVolume = useCallback(() => {
-    if (preDuckVolumeRef.current !== null && preDuckVolumeRef.current > 0) {
-      return preDuckVolumeRef.current;
-    }
-    return lastVolumeRef.current > 0 ? lastVolumeRef.current : volume > 0 ? volume : 0.8;
-  }, [volume]);
-
-  const getDuckedVolumeLevel = useCallback(() => {
+  const getDuckedLevel = useCallback(() => {
     const cfg = getSavedDjConfig();
-    const dipPercent = typeof cfg.duckingLevel === "number" ? cfg.duckingLevel : 30;
-    const baseVol = getTargetNormalVolume();
-    return Math.max(0.05, Math.min(baseVol, baseVol * (dipPercent / 100)));
-  }, [getTargetNormalVolume]);
+    const base = savedUserVolumeRef.current > 0 ? savedUserVolumeRef.current : 0.8;
+    const rawDip = typeof cfg.duckingLevel === "number" ? cfg.duckingLevel : 25;
+    // Interpret small numbers (0..1) as ratio or (1..100) as percentage; ensure clearly audible dip
+    const ratio = rawDip > 0 && rawDip <= 1 ? rawDip : Math.max(0.08, Math.min(0.45, rawDip / 100));
+    return Math.max(0.04, Math.min(base * 0.45, base * ratio));
+  }, []);
 
-  const restoreVolumeImmediately = useCallback(async () => {
-    clearFadeTimers();
-    if (isDuckingRef.current && preDuckVolumeRef.current !== null) {
-      const restoreVol = preDuckVolumeRef.current;
-      preDuckVolumeRef.current = null;
-      isDuckingRef.current = false;
-      await setVolume(restoreVol);
+  const duckAudioNow = useCallback(async () => {
+    if (fadeIntervalRef.current) {
+      clearInterval(fadeIntervalRef.current);
+      fadeIntervalRef.current = null;
     }
-  }, [clearFadeTimers, setVolume]);
-
-  const applyDuckedVolume = useCallback(async () => {
-    clearFadeTimers();
-    const baseVol = getTargetNormalVolume();
     if (!isDuckingRef.current) {
-      preDuckVolumeRef.current = baseVol;
+      savedUserVolumeRef.current = volume > 0 ? volume : savedUserVolumeRef.current || 0.8;
       isDuckingRef.current = true;
     }
-    await setVolume(getDuckedVolumeLevel());
-  }, [clearFadeTimers, getTargetNormalVolume, getDuckedVolumeLevel, setVolume]);
+    await setVolume(getDuckedLevel());
+  }, [volume, getDuckedLevel, setVolume]);
 
-  const startFadeInToSetVolume = useCallback(
-    async (genAtStart, duration = INTRO_FADE_IN_MS) => {
+  const restoreAudioNow = useCallback(async () => {
+    clearTimers();
+    isInIntroPhaseRef.current = false;
+    if (isDuckingRef.current) {
+      isDuckingRef.current = false;
+      await setVolume(savedUserVolumeRef.current || 0.8);
+    }
+  }, [clearTimers, setVolume]);
+
+  const startHoldingNextTrackPaused = useCallback(() => {
+    isInIntroPhaseRef.current = true;
+    if (holdPauseIntervalRef.current) {
+      clearInterval(holdPauseIntervalRef.current);
+    }
+    if (isPlayingRef.current) {
+      togglePlay();
+    }
+    // Re-check briefly in case the player auto-started the next track asynchronously
+    let checks = 0;
+    holdPauseIntervalRef.current = setInterval(() => {
+      checks += 1;
+      if (!isInIntroPhaseRef.current || checks > 8) {
+        clearInterval(holdPauseIntervalRef.current);
+        holdPauseIntervalRef.current = null;
+        return;
+      }
+      if (isPlayingRef.current) {
+        togglePlay();
+      }
+    }, 250);
+  }, [togglePlay]);
+
+  const releaseHoldAndFadeInTrack = useCallback(
+    async (genAtStart, durationMsToFade = INTRO_FADE_IN_MS) => {
       if (genAtStart !== sessionGenerationRef.current) return;
+      if (holdPauseIntervalRef.current) {
+        clearInterval(holdPauseIntervalRef.current);
+        holdPauseIntervalRef.current = null;
+      }
+      isInIntroPhaseRef.current = false;
+
+      const targetVol = savedUserVolumeRef.current || 0.8;
+      const startVol = getDuckedLevel();
+      isDuckingRef.current = true;
+      await setVolume(startVol);
+
+      if (!isPlayingRef.current) {
+        togglePlay();
+      }
+
       if (fadeIntervalRef.current) {
         clearInterval(fadeIntervalRef.current);
         fadeIntervalRef.current = null;
       }
 
-      const targetVol = getTargetNormalVolume();
-      const startVol = getDuckedVolumeLevel();
-      if (!isDuckingRef.current) {
-        preDuckVolumeRef.current = targetVol;
-        isDuckingRef.current = true;
-      }
-
-      await setVolume(startVol);
-      holdingNextTrackPausedRef.current = false;
-      ensureTrackResumed();
-
-      const steps = 12;
-      const stepMs = Math.max(100, Math.round(duration / steps));
-      let currentStep = 0;
+      const steps = 10;
+      const stepMs = Math.max(100, Math.round(durationMsToFade / steps));
+      let step = 0;
 
       fadeIntervalRef.current = setInterval(async () => {
         if (genAtStart !== sessionGenerationRef.current) {
@@ -263,33 +276,32 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
           fadeIntervalRef.current = null;
           return;
         }
-        currentStep += 1;
-        const ratio = Math.min(1, currentStep / steps);
-        const nextVol = startVol + (targetVol - startVol) * ratio;
+        step += 1;
+        const pct = Math.min(1, step / steps);
+        const nextVol = startVol + (targetVol - startVol) * pct;
         await setVolume(Number(nextVol.toFixed(3)));
 
-        if (currentStep >= steps) {
+        if (step >= steps) {
           clearInterval(fadeIntervalRef.current);
           fadeIntervalRef.current = null;
-          preDuckVolumeRef.current = null;
           isDuckingRef.current = false;
           await setVolume(targetVol);
-          ensureTrackResumed();
+          if (!isPlayingRef.current) {
+            togglePlay();
+          }
         }
       }, stepMs);
     },
-    [getTargetNormalVolume, getDuckedVolumeLevel, setVolume, ensureTrackResumed]
+    [getDuckedLevel, setVolume, togglePlay]
   );
 
   const dumpCommentaryAndSilence = useCallback(
     async (showSkipNotice = true) => {
       sessionGenerationRef.current += 1;
-      bridgeQueueRef.current = [];
-      isBridgingRef.current = false;
-      holdingNextTrackPausedRef.current = false;
-      clearFadeTimers();
+      pendingBridgeIntroRef.current = null;
+      clearTimers();
       voiceService.stop();
-      await restoreVolumeImmediately();
+      await restoreAudioNow();
       setCommentaryReadyForCue(false);
       setCueKey("");
 
@@ -297,7 +309,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         setSkipSilenceActive(true);
       }
     },
-    [clearFadeTimers, restoreVolumeImmediately]
+    [clearTimers, restoreAudioNow]
   );
 
   const findNextUpcomingTrack = useCallback(() => {
@@ -329,25 +341,21 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
   useEffect(() => {
     const unsubscribe = voiceService.subscribe((speaking) => {
       setIsDjSpeaking(speaking);
-      if (
-        !speaking &&
-        !isBridgingRef.current &&
-        !holdingNextTrackPausedRef.current &&
-        !fadeIntervalRef.current
-      ) {
-        restoreVolumeImmediately();
+      if (!speaking && !isInIntroPhaseRef.current && !pendingBridgeIntroRef.current && !fadeIntervalRef.current) {
+        restoreAudioNow();
       }
     });
     return () => {
       unsubscribe();
-      clearFadeTimers();
+      clearTimers();
       voiceService.stop();
     };
-  }, [clearFadeTimers, restoreVolumeImmediately]);
+  }, [clearTimers, restoreAudioNow]);
 
+  // Capture user volume changes only when NOT ducked or fading
   useEffect(() => {
-    if (volume > 0 && !isDuckingRef.current) {
-      lastVolumeRef.current = volume;
+    if (volume > 0 && !isDuckingRef.current && !fadeIntervalRef.current) {
+      savedUserVolumeRef.current = volume;
     }
   }, [volume]);
 
@@ -363,37 +371,42 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     };
   }, [trackIdentity, positionMs, effectiveDur]);
 
-  // Track change handler: detect skip vs. natural song transition
+  // Track change: if we have a pending Bridge intro, hold the new track paused and deliver intro commentary
   useEffect(() => {
     if (!trackIdentity) return;
     if (prevTrackIdRef.current && prevTrackIdRef.current !== trackIdentity) {
       const prev = lastPlaybackStateRef.current;
       const finishedNaturally =
-        prev.durMs > 2000 && prev.posMs > 2000 && prev.durMs - prev.posMs <= OUTRO_DUCK_WINDOW_MS + 1500;
+        prev.durMs > 2000 && prev.posMs > 2000 && prev.durMs - prev.posMs <= OUTRO_DUCK_WINDOW_MS + 2000;
 
       setActiveQuestion("");
       setAssistantQuestion("");
       prepTriggeredForTrackRef.current = "";
-      handoffTriggeredForTrackRef.current = "";
+      outroTriggeredForTrackRef.current = "";
 
-      if (
-        !finishedNaturally &&
-        !isBridgingRef.current &&
-        !holdingNextTrackPausedRef.current
-      ) {
+      if (pendingBridgeIntroRef.current) {
+        const queuedIntro = pendingBridgeIntroRef.current;
+        pendingBridgeIntroRef.current = null;
+        const incomingTrack = currentTrack || queuedIntro.track;
+        const nextKey = incomingTrack?.trackKey || incomingTrack?.id || incomingTrack?.title || trackIdentity;
+        const introCue = `${nextKey}:intro`;
+
+        setSkipSilenceActive(false);
+        setSlotPhase("intro");
+        setCueKey(introCue);
+        setCommentaryReadyForCue(true);
+        startHoldingNextTrackPaused();
+      } else if (!finishedNaturally && !isInIntroPhaseRef.current) {
         dumpCommentaryAndSilence(true);
       } else {
         setSkipSilenceActive(false);
-        if ((isBridgingRef.current || holdingNextTrackPausedRef.current) && isPlayingRef.current) {
-          ensureTrackPausedForIntro();
-        }
-        if (!isBridgingRef.current) {
+        if (!isInIntroPhaseRef.current) {
           setCommentaryReadyForCue(false);
         }
       }
     }
     prevTrackIdRef.current = trackIdentity;
-  }, [trackIdentity, dumpCommentaryAndSilence, ensureTrackPausedForIntro]);
+  }, [trackIdentity, currentTrack, dumpCommentaryAndSilence, startHoldingNextTrackPaused]);
 
   // 1. Final 30s before track finishes: build commentary in background
   useEffect(() => {
@@ -404,99 +417,39 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     if (inFinalThirtySeconds && prepTriggeredForTrackRef.current !== trackIdentity) {
       prepTriggeredForTrackRef.current = trackIdentity;
       setSkipSilenceActive(false);
-
-      const mode = resolveEffectiveTiming(getSavedDjConfig().commentaryTiming, trackIdentity);
-      if (mode === "Beginning of Track") {
-        const nextTrack = findNextUpcomingTrack();
-        const nextKey = nextTrack?.trackKey || nextTrack?.id || nextTrack?.title || "next-track";
-        const nextCue = `${nextKey}:intro`;
-        bridgeQueueRef.current = [
-          {
-            cue: nextCue,
-            track: nextTrack || currentTrack,
-            phase: "intro",
-            isIncomingIntro: true
-          }
-        ];
-        isBridgingRef.current = true;
-        setSlotPhase("intro");
-        setCueKey(nextCue);
-      } else {
-        const currentOutroCue = `${trackIdentity}:outro`;
-        bridgeQueueRef.current = [];
-        isBridgingRef.current = false;
-        setSlotPhase("outro");
-        setCueKey(currentOutroCue);
-      }
+      setSlotPhase("outro");
+      setCueKey(`${trackIdentity}:outro`);
       setCommentaryReadyForCue(true);
     }
-  }, [trackIdentity, positionMs, effectiveDur, currentTrack, findNextUpcomingTrack]);
+  }, [trackIdentity, positionMs, effectiveDur]);
 
-  // 2. ~5s before end of track: duck outgoing track and start outro/intro handoff
+  // 2. ~5s from end of track: duck music immediately and queue Bridge intro for next song
   useEffect(() => {
     if (!trackIdentity || !effectiveDur || effectiveDur <= OUTRO_DUCK_WINDOW_MS) return;
     if (!autoSpeakEnabled || skipSilenceActive || !commentaryReadyForCue) return;
 
     const remainingMs = effectiveDur - positionMs;
-    const inFiveSecondOutroWindow =
+    const inFiveSecondWindow =
       isPlaying && positionMs > 1000 && remainingMs > 0 && remainingMs <= OUTRO_DUCK_WINDOW_MS;
 
-    if (inFiveSecondOutroWindow && handoffTriggeredForTrackRef.current !== trackIdentity) {
-      handoffTriggeredForTrackRef.current = trackIdentity;
+    if (inFiveSecondWindow && outroTriggeredForTrackRef.current !== trackIdentity) {
+      outroTriggeredForTrackRef.current = trackIdentity;
       const mode = resolveEffectiveTiming(getSavedDjConfig().commentaryTiming, trackIdentity);
-      const currentOutroCue = `${trackIdentity}:outro`;
       const nextTrack = findNextUpcomingTrack();
       const nextKey = nextTrack?.trackKey || nextTrack?.id || nextTrack?.title || "next-track";
 
-      applyDuckedVolume();
-
       if (mode === "Bridge (Both Outro & Intro)") {
-        bridgeQueueRef.current = [
-          {
-            cue: currentOutroCue,
-            track: currentTrack,
-            phase: "outro",
-            isIncomingIntro: false
-          },
-          {
-            cue: `${nextKey}:intro`,
-            track: nextTrack || currentTrack,
-            phase: "intro",
-            isIncomingIntro: true
-          }
-        ];
-        isBridgingRef.current = true;
-        holdingNextTrackPausedRef.current = false;
-        setSlotPhase("outro");
-        setCueKey(currentOutroCue);
-      } else if (mode === "Beginning of Track") {
-        const nextIntroCue = `${nextKey}:intro`;
-        bridgeQueueRef.current = [
-          {
-            cue: nextIntroCue,
-            track: nextTrack || currentTrack,
-            phase: "intro",
-            isIncomingIntro: true
-          }
-        ];
-        isBridgingRef.current = true;
-        holdingNextTrackPausedRef.current = false;
-        setSlotPhase("intro");
-        setCueKey(nextIntroCue);
+        pendingBridgeIntroRef.current = {
+          track: nextTrack,
+          cue: `${nextKey}:intro`
+        };
       } else {
-        bridgeQueueRef.current = [
-          {
-            cue: currentOutroCue,
-            track: currentTrack,
-            phase: "outro",
-            isIncomingIntro: false
-          }
-        ];
-        isBridgingRef.current = false;
-        holdingNextTrackPausedRef.current = false;
-        setSlotPhase("outro");
-        setCueKey(currentOutroCue);
+        pendingBridgeIntroRef.current = null;
       }
+
+      duckAudioNow();
+      setSlotPhase("outro");
+      setCueKey(`${trackIdentity}:outro`);
     }
   }, [
     trackIdentity,
@@ -506,21 +459,15 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     autoSpeakEnabled,
     skipSilenceActive,
     commentaryReadyForCue,
-    currentTrack,
     findNextUpcomingTrack,
-    applyDuckedVolume
+    duckAudioNow
   ]);
 
-  const activeTargetTrack =
-    (isBridgingRef.current || cueKey.endsWith(":intro")) && bridgeQueueRef.current[0]?.track
-      ? bridgeQueueRef.current[0].track
-      : currentTrack;
-
-  // Fetch commentary for active cue / track / question
+  // Fetch commentary for active cue / question
   useEffect(() => {
-    if (!isOpen || !activeTargetTrack) return undefined;
+    if (!isOpen || !currentTrack) return undefined;
 
-    const resolvedPersona = resolvePersonaForTrack(activeTargetTrack);
+    const resolvedPersona = resolvePersonaForTrack(currentTrack);
 
     if (skipSilenceActive && !activeQuestion) {
       setCommentaryState({
@@ -559,7 +506,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       isRealCommentary: false
     }));
 
-    fetchTrackCommentary(activeTargetTrack, {
+    fetchTrackCommentary(currentTrack, {
       persona: resolvedPersona.id,
       question: activeQuestion,
       slotPhase,
@@ -579,11 +526,11 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       .catch((err) => {
         if (err?.name === "AbortError" || genAtStart !== sessionGenerationRef.current) return;
         const albumNote =
-          activeTargetTrack.album && activeTargetTrack.album !== "Master Vault"
-            ? ` from ${activeTargetTrack.album}`
+          currentTrack.album && currentTrack.album !== "Master Vault"
+            ? ` from ${currentTrack.album}`
             : "";
         setCommentaryState({
-          text: `"${activeTargetTrack.title}" by ${activeTargetTrack.artist}${albumNote}.`,
+          text: `"${currentTrack.title}" by ${currentTrack.artist}${albumNote}.`,
           source: "MusicBrainz",
           personaLabel: resolvedPersona.label,
           loading: false,
@@ -595,7 +542,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     return () => controller.abort();
   }, [
     isOpen,
-    activeTargetTrack,
+    currentTrack,
     activeQuestion,
     configEpoch,
     slotPhase,
@@ -605,24 +552,8 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     hideSkipWarning
   ]);
 
-  const advanceToQueuedIntroIfNeeded = useCallback(() => {
-    if (bridgeQueueRef.current.length > 1) {
-      bridgeQueueRef.current.shift();
-      const nextStep = bridgeQueueRef.current[0];
-      if (nextStep) {
-        holdingNextTrackPausedRef.current = true;
-        ensureTrackPausedForIntro();
-        setSlotPhase(nextStep.phase);
-        setCueKey(nextStep.cue);
-        setCommentaryReadyForCue(true);
-        return true;
-      }
-    }
-    return false;
-  }, [ensureTrackPausedForIntro]);
-
-  const speakWithRadioTransition = useCallback(
-    async (textToSpeak, { hasQueuedIntroAfter = false, isFinalSpokenBlock = true, isIntroBlock = false } = {}) => {
+  const speakCommentarySegment = useCallback(
+    async (textToSpeak, { isIntro = false } = {}) => {
       if (!textToSpeak) return;
       const genAtStart = sessionGenerationRef.current;
 
@@ -631,19 +562,15 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         fadeInTimerRef.current = null;
       }
 
-      await applyDuckedVolume();
+      await duckAudioNow();
 
-      if (isIntroBlock) {
-        ensureTrackPausedForIntro();
-      }
-
-      if (isFinalSpokenBlock) {
-        const totalEstMs = estimateSpeechDurationMs(textToSpeak);
-        const fadeStartDelayMs = Math.max(1000, totalEstMs - INTRO_FADE_IN_MS);
-
+      if (isIntro) {
+        startHoldingNextTrackPaused();
+        const estMs = estimateSpeechDurationMs(textToSpeak);
+        const fadeStartMs = Math.max(1200, estMs - INTRO_FADE_IN_MS);
         fadeInTimerRef.current = setTimeout(() => {
-          startFadeInToSetVolume(genAtStart, INTRO_FADE_IN_MS);
-        }, fadeStartDelayMs);
+          releaseHoldAndFadeInTrack(genAtStart, INTRO_FADE_IN_MS);
+        }, fadeStartMs);
       }
 
       try {
@@ -653,40 +580,19 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
           clearTimeout(fadeInTimerRef.current);
           fadeInTimerRef.current = null;
         }
-
         if (genAtStart === sessionGenerationRef.current) {
-          if (hasQueuedIntroAfter) {
-            const movedToIntro = advanceToQueuedIntroIfNeeded();
-            if (movedToIntro) {
-              return;
-            }
-          }
-
-          if (isFinalSpokenBlock) {
-            await startFadeInToSetVolume(genAtStart, 1000);
+          if (isIntro) {
+            await releaseHoldAndFadeInTrack(genAtStart, 1000);
           } else {
-            ensureTrackResumed();
+            await restoreAudioNow();
           }
-
-          isBridgingRef.current = false;
-          bridgeQueueRef.current = [];
-          holdingNextTrackPausedRef.current = false;
-          await restoreVolumeImmediately();
-          ensureTrackResumed();
         }
       }
     },
-    [
-      advanceToQueuedIntroIfNeeded,
-      applyDuckedVolume,
-      ensureTrackPausedForIntro,
-      ensureTrackResumed,
-      restoreVolumeImmediately,
-      startFadeInToSetVolume
-    ]
+    [duckAudioNow, releaseHoldAndFadeInTrack, restoreAudioNow, startHoldingNextTrackPaused]
   );
 
-  // Speak commentary whenever real commentary for the active cueKey is loaded & ready
+  // Speak outro at ~5s remaining and speak intro when new track's intro commentary is ready
   useEffect(() => {
     if (
       !autoSpeakEnabled ||
@@ -700,30 +606,15 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       return;
     }
 
-    // Only auto-speak during active handoff/intro/bridge windows (not merely on initial 30s background build)
-    const isHandoffCue =
-      cueKey.endsWith(":intro") ||
-      handoffTriggeredForTrackRef.current === trackIdentity ||
-      isBridgingRef.current;
+    const isIntroCue = cueKey.endsWith(":intro");
+    const isOutroSpeakTime =
+      cueKey.endsWith(":outro") && outroTriggeredForTrackRef.current === trackIdentity;
 
-    if (!isHandoffCue) return;
+    if (!isIntroCue && !isOutroSpeakTime) return;
     if (spokenCuesRef.current.has(cueKey)) return;
 
     spokenCuesRef.current.add(cueKey);
-
-    const hasQueuedIntroAfter =
-      isBridgingRef.current &&
-      bridgeQueueRef.current.length > 1 &&
-      bridgeQueueRef.current[0]?.cue === cueKey;
-
-    const isFinalSpokenBlock = !hasQueuedIntroAfter;
-    const isIntroBlock = slotPhase === "intro" || cueKey.endsWith(":intro");
-
-    speakWithRadioTransition(commentaryState.text, {
-      hasQueuedIntroAfter,
-      isFinalSpokenBlock,
-      isIntroBlock
-    });
+    speakCommentarySegment(commentaryState.text, { isIntro: isIntroCue });
   }, [
     autoSpeakEnabled,
     skipSilenceActive,
@@ -733,33 +624,24 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     commentaryState.cueKey,
     cueKey,
     trackIdentity,
-    slotPhase,
-    speakWithRadioTransition
+    speakCommentarySegment
   ]);
 
   const handleToggleSpeak = useCallback(async () => {
     if (isDjSpeaking) {
       voiceService.stop();
-      isBridgingRef.current = false;
-      bridgeQueueRef.current = [];
-      holdingNextTrackPausedRef.current = false;
-      await restoreVolumeImmediately();
-      ensureTrackResumed();
+      await restoreAudioNow();
       return;
     }
     if (!commentaryState.text || !commentaryState.isRealCommentary) return;
-    await speakWithRadioTransition(commentaryState.text, {
-      hasQueuedIntroAfter: false,
-      isFinalSpokenBlock: true,
-      isIntroBlock: false
-    });
+    await speakCommentarySegment(commentaryState.text, { isIntro: slotPhase === "intro" });
   }, [
     isDjSpeaking,
     commentaryState.text,
     commentaryState.isRealCommentary,
-    restoreVolumeImmediately,
-    ensureTrackResumed,
-    speakWithRadioTransition
+    restoreAudioNow,
+    speakCommentarySegment,
+    slotPhase
   ]);
 
   const handleToggleAutoSpeak = () => {
@@ -771,12 +653,9 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         // Ignore storage errors
       }
       if (!next) {
-        isBridgingRef.current = false;
-        bridgeQueueRef.current = [];
-        holdingNextTrackPausedRef.current = false;
+        pendingBridgeIntroRef.current = null;
         voiceService.stop();
-        restoreVolumeImmediately();
-        ensureTrackResumed();
+        restoreAudioNow();
       }
       return next;
     });
@@ -854,18 +733,18 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
 
   const handleVolumeChange = (e) => {
     const nextVol = Number(e.target.value) / 100;
-    if (nextVol > 0 && !isDuckingRef.current) {
-      lastVolumeRef.current = nextVol;
+    if (nextVol > 0 && !isDuckingRef.current && !fadeIntervalRef.current) {
+      savedUserVolumeRef.current = nextVol;
     }
     setVolume(nextVol);
   };
 
   const handleToggleMute = () => {
     if (volume > 0) {
-      if (!isDuckingRef.current) lastVolumeRef.current = volume;
+      if (!isDuckingRef.current && !fadeIntervalRef.current) savedUserVolumeRef.current = volume;
       setVolume(0);
     } else {
-      const restoreVol = lastVolumeRef.current > 0 ? lastVolumeRef.current : 0.8;
+      const restoreVol = savedUserVolumeRef.current > 0 ? savedUserVolumeRef.current : 0.8;
       setVolume(restoreVol);
     }
   };
@@ -878,7 +757,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       ? "Repeat: Queue / Playlist"
       : "Repeat: Off";
 
-  // Pill ONLY appears during the final 30s build window as a steady countdown (e.g., 30s -> 0s)
   const rawRemainingMs = effectiveDur > 0 ? Math.max(0, effectiveDur - positionMs) : 0;
   const isInFinalThirtyWindow =
     !isScrubbing &&
