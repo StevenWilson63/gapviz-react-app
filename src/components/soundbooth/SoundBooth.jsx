@@ -15,8 +15,8 @@ const formatTime = (ms) => {
 };
 
 const TIMING_MODES = ["End of Track", "Beginning of Track", "Bridge (Both Outro & Intro)"];
-const PREP_WINDOW_MS = 30000; // Start building commentary in final 30s before song ends
-const OUTRO_DUCK_WINDOW_MS = 5000; // Duck outgoing track ~5s before song ends and start speaking over ducked bed
+const PREP_WINDOW_MS = 30000; // Final 30 seconds build window before track end
+const OUTRO_DUCK_WINDOW_MS = 5000; // Duck outgoing track ~5s before song ends
 const INTRO_FADE_IN_MS = 3000; // Start fading next track in during last 3s of intro commentary
 const SKIP_DISMISS_STORAGE_KEY = "gapviz_hide_skip_warning_v1";
 
@@ -170,7 +170,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
   const prepTriggeredForTrackRef = useRef("");
   const handoffTriggeredForTrackRef = useRef("");
   const spokenCuesRef = useRef(new Set());
-  const armedSpeakCueRef = useRef("");
   const sessionGenerationRef = useRef(0);
 
   useEffect(() => {
@@ -235,7 +234,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     await setVolume(getDuckedVolumeLevel());
   }, [clearFadeTimers, getTargetNormalVolume, getDuckedVolumeLevel, setVolume]);
 
-  // Starts playing/fading the next track from ducked volume up to set volume over `duration`
   const startFadeInToSetVolume = useCallback(
     async (genAtStart, duration = INTRO_FADE_IN_MS) => {
       if (genAtStart !== sessionGenerationRef.current) return;
@@ -289,7 +287,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       bridgeQueueRef.current = [];
       isBridgingRef.current = false;
       holdingNextTrackPausedRef.current = false;
-      armedSpeakCueRef.current = "";
       clearFadeTimers();
       voiceService.stop();
       await restoreVolumeImmediately();
@@ -335,7 +332,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       if (
         !speaking &&
         !isBridgingRef.current &&
-        !armedSpeakCueRef.current &&
         !holdingNextTrackPausedRef.current &&
         !fadeIntervalRef.current
       ) {
@@ -383,17 +379,15 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       if (
         !finishedNaturally &&
         !isBridgingRef.current &&
-        !armedSpeakCueRef.current &&
         !holdingNextTrackPausedRef.current
       ) {
         dumpCommentaryAndSilence(true);
       } else {
         setSkipSilenceActive(false);
-        // If we are in an active intro/bridge speech handoff, hold the new track paused until intro fade-in
-        if ((isBridgingRef.current || armedSpeakCueRef.current.endsWith(":intro")) && isPlayingRef.current) {
+        if ((isBridgingRef.current || holdingNextTrackPausedRef.current) && isPlayingRef.current) {
           ensureTrackPausedForIntro();
         }
-        if (!isBridgingRef.current && !armedSpeakCueRef.current) {
+        if (!isBridgingRef.current) {
           setCommentaryReadyForCue(false);
         }
       }
@@ -401,7 +395,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     prevTrackIdRef.current = trackIdentity;
   }, [trackIdentity, dumpCommentaryAndSilence, ensureTrackPausedForIntro]);
 
-  // 1. Last 30 seconds before track finishes: build commentary ONCE in background
+  // 1. Final 30s before track finishes: build commentary in background
   useEffect(() => {
     if (!trackIdentity || !effectiveDur || effectiveDur <= PREP_WINDOW_MS) return;
     const remainingMs = effectiveDur - positionMs;
@@ -438,7 +432,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     }
   }, [trackIdentity, positionMs, effectiveDur, currentTrack, findNextUpcomingTrack]);
 
-  // 2. ~5 seconds from end of track: duck outgoing song AND immediately speak outro over ducked track
+  // 2. ~5s before end of track: duck outgoing track and start outro/intro handoff
   useEffect(() => {
     if (!trackIdentity || !effectiveDur || effectiveDur <= OUTRO_DUCK_WINDOW_MS) return;
     if (!autoSpeakEnabled || skipSilenceActive || !commentaryReadyForCue) return;
@@ -454,7 +448,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       const nextTrack = findNextUpcomingTrack();
       const nextKey = nextTrack?.trackKey || nextTrack?.id || nextTrack?.title || "next-track";
 
-      // Duck immediately as the DJ begins speaking over the fading/ducked track
       applyDuckedVolume();
 
       if (mode === "Bridge (Both Outro & Intro)") {
@@ -476,7 +469,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         holdingNextTrackPausedRef.current = false;
         setSlotPhase("outro");
         setCueKey(currentOutroCue);
-        armedSpeakCueRef.current = currentOutroCue;
       } else if (mode === "Beginning of Track") {
         const nextIntroCue = `${nextKey}:intro`;
         bridgeQueueRef.current = [
@@ -491,7 +483,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         holdingNextTrackPausedRef.current = false;
         setSlotPhase("intro");
         setCueKey(nextIntroCue);
-        armedSpeakCueRef.current = nextIntroCue;
       } else {
         bridgeQueueRef.current = [
           {
@@ -505,7 +496,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         holdingNextTrackPausedRef.current = false;
         setSlotPhase("outro");
         setCueKey(currentOutroCue);
-        armedSpeakCueRef.current = currentOutroCue;
       }
     }
   }, [
@@ -522,12 +512,11 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
   ]);
 
   const activeTargetTrack =
-    (isBridgingRef.current || armedSpeakCueRef.current.endsWith(":intro")) &&
-    bridgeQueueRef.current[0]?.track
+    (isBridgingRef.current || cueKey.endsWith(":intro")) && bridgeQueueRef.current[0]?.track
       ? bridgeQueueRef.current[0].track
       : currentTrack;
 
-  // Fetch commentary ONLY when cueKey/activeQuestion/config changes
+  // Fetch commentary for active cue / track / question
   useEffect(() => {
     if (!isOpen || !activeTargetTrack) return undefined;
 
@@ -625,14 +614,13 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         ensureTrackPausedForIntro();
         setSlotPhase(nextStep.phase);
         setCueKey(nextStep.cue);
-        armedSpeakCueRef.current = nextStep.cue;
+        setCommentaryReadyForCue(true);
         return true;
       }
     }
     return false;
   }, [ensureTrackPausedForIntro]);
 
-  // Speaks over ducked audio, pauses incoming song during intro speech, fades in during last ~3s, and ensures playback resumes
   const speakWithRadioTransition = useCallback(
     async (textToSpeak, { hasQueuedIntroAfter = false, isFinalSpokenBlock = true, isIntroBlock = false } = {}) => {
       if (!textToSpeak) return;
@@ -683,7 +671,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
           isBridgingRef.current = false;
           bridgeQueueRef.current = [];
           holdingNextTrackPausedRef.current = false;
-          armedSpeakCueRef.current = "";
           await restoreVolumeImmediately();
           ensureTrackResumed();
         }
@@ -699,35 +686,38 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     ]
   );
 
+  // Speak commentary whenever real commentary for the active cueKey is loaded & ready
   useEffect(() => {
     if (
       !autoSpeakEnabled ||
       skipSilenceActive ||
       commentaryState.loading ||
       !commentaryState.isRealCommentary ||
-      !commentaryState.text
+      !commentaryState.text ||
+      !cueKey ||
+      commentaryState.cueKey !== cueKey
     ) {
       return;
     }
 
-    const targetCue = armedSpeakCueRef.current;
-    if (!targetCue || targetCue !== cueKey || commentaryState.cueKey !== targetCue) {
-      return;
-    }
-    if (spokenCuesRef.current.has(targetCue)) {
-      return;
-    }
+    // Only auto-speak during active handoff/intro/bridge windows (not merely on initial 30s background build)
+    const isHandoffCue =
+      cueKey.endsWith(":intro") ||
+      handoffTriggeredForTrackRef.current === trackIdentity ||
+      isBridgingRef.current;
 
-    armedSpeakCueRef.current = "";
-    spokenCuesRef.current.add(targetCue);
+    if (!isHandoffCue) return;
+    if (spokenCuesRef.current.has(cueKey)) return;
+
+    spokenCuesRef.current.add(cueKey);
 
     const hasQueuedIntroAfter =
       isBridgingRef.current &&
       bridgeQueueRef.current.length > 1 &&
-      bridgeQueueRef.current[0]?.cue === targetCue;
+      bridgeQueueRef.current[0]?.cue === cueKey;
 
     const isFinalSpokenBlock = !hasQueuedIntroAfter;
-    const isIntroBlock = slotPhase === "intro";
+    const isIntroBlock = slotPhase === "intro" || cueKey.endsWith(":intro");
 
     speakWithRadioTransition(commentaryState.text, {
       hasQueuedIntroAfter,
@@ -742,6 +732,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     commentaryState.text,
     commentaryState.cueKey,
     cueKey,
+    trackIdentity,
     slotPhase,
     speakWithRadioTransition
   ]);
@@ -752,7 +743,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       isBridgingRef.current = false;
       bridgeQueueRef.current = [];
       holdingNextTrackPausedRef.current = false;
-      armedSpeakCueRef.current = "";
       await restoreVolumeImmediately();
       ensureTrackResumed();
       return;
@@ -781,7 +771,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         // Ignore storage errors
       }
       if (!next) {
-        armedSpeakCueRef.current = "";
         isBridgingRef.current = false;
         bridgeQueueRef.current = [];
         holdingNextTrackPausedRef.current = false;
@@ -889,21 +878,16 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       ? "Repeat: Queue / Playlist"
       : "Repeat: Off";
 
-  // Dedicated countdown to building commentary (separate from the attribution source pill)
-  const remainingTrackMs = Math.max(0, effectiveDuration - activePositionMs);
-  const secondsUntilPrepWindow = Math.max(0, Math.ceil((remainingTrackMs - PREP_WINDOW_MS) / 1000));
-  const remainingInFinalThirtySec = Math.max(0, Math.ceil(remainingTrackMs / 1000));
-
-  let buildCountdownLabel = null;
-  if (commentaryState.loading) {
-    buildCountdownLabel = `Building in final 30s (${remainingInFinalThirtySec}s left)`;
-  } else if (commentaryState.isRealCommentary) {
-    buildCountdownLabel = "Commentary ready";
-  } else if (!activeQuestion) {
-    buildCountdownLabel = skipSilenceActive
-      ? `Skipped • Builds in ${formatTime(secondsUntilPrepWindow * 1000)}`
-      : `Builds in ${formatTime(secondsUntilPrepWindow * 1000)}`;
-  }
+  // Pill ONLY appears during the final 30s build window as a steady countdown (e.g., 30s -> 0s)
+  const rawRemainingMs = effectiveDur > 0 ? Math.max(0, effectiveDur - positionMs) : 0;
+  const isInFinalThirtyWindow =
+    !isScrubbing &&
+    effectiveDur > PREP_WINDOW_MS &&
+    positionMs > 1000 &&
+    rawRemainingMs > 0 &&
+    rawRemainingMs <= PREP_WINDOW_MS &&
+    (commentaryState.loading || !commentaryState.isRealCommentary);
+  const thirtySecCountdown = Math.min(30, Math.max(0, Math.ceil(rawRemainingMs / 1000)));
 
   return (
     <div className="soundbooth-overlay">
@@ -1222,24 +1206,9 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
           className="commentary-attribution-wrapper"
           style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: "8px", flexWrap: "wrap" }}
         >
-          {buildCountdownLabel && (
-            <span
-              className="commentary-countdown-pill"
-              style={{
-                padding: "3px 9px",
-                borderRadius: "999px",
-                fontSize: "11px",
-                fontWeight: 600,
-                backgroundColor: commentaryState.isRealCommentary
-                  ? "rgba(34, 197, 94, 0.14)"
-                  : "rgba(255, 255, 255, 0.07)",
-                border: commentaryState.isRealCommentary
-                  ? "1px solid rgba(34, 197, 94, 0.45)"
-                  : "1px solid rgba(255, 255, 255, 0.16)",
-                color: commentaryState.isRealCommentary ? "#86efac" : "#d4d4d8"
-              }}
-            >
-              {buildCountdownLabel}
+          {isInFinalThirtyWindow && (
+            <span className="commentary-attribution-pill">
+              Building commentary ({thirtySecCountdown}s)
             </span>
           )}
           <span className="commentary-attribution-pill">
