@@ -2,7 +2,11 @@
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { usePlayer } from "../../context/PlayerContext";
-import { fetchTrackCommentary, resolvePersonaForTrack } from "../../services/commentaryService";
+import {
+  fetchTrackCommentary,
+  resolvePersonaForTrack,
+  prefetchTrackBothSlots
+} from "../../services/commentaryService";
 import { voiceService, getSavedDjConfig } from "../../services/voiceService";
 import "./SoundBooth.css";
 
@@ -168,6 +172,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
   const prevTrackIdRef = useRef("");
   const lastPlaybackStateRef = useRef({ trackId: "", posMs: 0, durMs: 0 });
   const prepTriggeredForTrackRef = useRef("");
+  const prefetchedNextTrackRef = useRef("");
   const outroTriggeredForTrackRef = useRef("");
   const spokenOutrosRef = useRef(new Set());
   const spokenIntrosRef = useRef(new Set());
@@ -330,6 +335,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       setActiveQuestion("");
       setAssistantQuestion("");
       prepTriggeredForTrackRef.current = "";
+      prefetchedNextTrackRef.current = "";
       outroTriggeredForTrackRef.current = "";
 
       const mode = resolveEffectiveTiming(getSavedDjConfig().commentaryTiming, trackIdentity);
@@ -366,7 +372,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     }
   }, [introHoldActiveRef, isPlaying, setIsPlaying]);
 
-  // 1. Final 30s before track finishes: build commentary in background
+  // 1. Final 30s before track finishes: warm both intro & outro for current track and next upcoming track
   useEffect(() => {
     if (!trackIdentity || !effectiveDur || effectiveDur <= PREP_WINDOW_MS) return;
     const remainingMs = effectiveDur - positionMs;
@@ -378,8 +384,34 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       setSlotPhase("outro");
       setCueKey(`${trackIdentity}:outro`);
       setCommentaryReadyForCue(true);
+
+      const persona = resolvePersonaForTrack(currentTrack);
+      prefetchTrackBothSlots(currentTrack, {
+        persona: persona.id,
+        playlistName: queueMeta?.name
+      });
+
+      const tracks = Array.isArray(queueMeta?.tracks) ? queueMeta.tracks : [];
+      const currentIdx = tracks.findIndex(
+        (t) =>
+          t.status === "current" ||
+          (t.trackKey && currentTrack?.trackKey && t.trackKey === currentTrack.trackKey)
+      );
+      const upcomingTrack =
+        currentIdx >= 0 && currentIdx + 1 < tracks.length
+          ? tracks[currentIdx + 1]
+          : tracks.find((t) => t.status === "upcoming") || null;
+
+      const upcomingKey = upcomingTrack?.trackKey || upcomingTrack?.id || upcomingTrack?.title || "";
+      if (upcomingTrack && upcomingKey && prefetchedNextTrackRef.current !== upcomingKey) {
+        prefetchedNextTrackRef.current = upcomingKey;
+        prefetchTrackBothSlots(upcomingTrack, {
+          persona: persona.id,
+          playlistName: queueMeta?.name
+        });
+      }
     }
-  }, [trackIdentity, positionMs, effectiveDur]);
+  }, [trackIdentity, positionMs, effectiveDur, currentTrack, queueMeta]);
 
   // 2. ~5s before end of track: duck music immediately and start outro speech
   useEffect(() => {
@@ -549,7 +581,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
           }
           if (genAtStart === sessionGenerationRef.current) {
             if (isIntro) {
-              // Intro finished speaking: now start the current track and fade into full volume within ~1s
               await fadeIntoFullVolumeAfterSpeech(genAtStart, POST_SPEECH_FADE_IN_MS);
             } else if (!outroSpeakingRef.current && !introHoldActiveRef.current) {
               await restoreAudioNow(false);
