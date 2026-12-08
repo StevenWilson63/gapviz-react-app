@@ -17,8 +17,8 @@ const formatTime = (ms) => {
 const TIMING_MODES = ["End of Track", "Beginning of Track", "Bridge (Both Outro & Intro)"];
 const PREP_WINDOW_MS = 30000; // Final 30s build window before track end
 const OUTRO_DUCK_WINDOW_MS = 5000; // ~5s before track ends: duck music and start outro speech
-const BETWEEN_SEGMENTS_PAUSE_MS = 650; // Brief breath between outro and intro
-const POST_SPEECH_FADE_IN_MS = 1000; // Fade into full volume within ~1s of DJ finishing speech
+const BETWEEN_SEGMENTS_PAUSE_MS = 750; // Audible breath between outro and intro
+const POST_SPEECH_FADE_IN_MS = 1000; // Fade into full volume within ~1s after intro speech finishes
 const SKIP_DISMISS_STORAGE_KEY = "gapviz_hide_skip_warning_v1";
 
 function normalizeTimingMode(rawTiming) {
@@ -163,7 +163,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
   const fadeIntervalRef = useRef(null);
   const waitingForBridgeIntroTrackRef = useRef(false);
   const pendingBridgeIntroTrackRef = useRef(null);
-  const isHoldingIntroPauseRef = useRef(false);
+  const introHoldActiveRef = useRef(false);
   const outroSpeakingRef = useRef(false);
   const activeSpeechPromiseRef = useRef(Promise.resolve());
   const prevTrackIdRef = useRef("");
@@ -221,9 +221,11 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
 
   const restoreAudioNow = useCallback(
     async (force = false) => {
-      if (!force && (isFadingInRef.current || outroSpeakingRef.current)) return;
+      if (!force && (isFadingInRef.current || outroSpeakingRef.current || introHoldActiveRef.current)) {
+        return;
+      }
       stopFadeInterval();
-      isHoldingIntroPauseRef.current = false;
+      introHoldActiveRef.current = false;
       waitingForBridgeIntroTrackRef.current = false;
       pendingBridgeIntroTrackRef.current = null;
       if (isDuckingRef.current) {
@@ -234,14 +236,14 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     [setVolume, stopFadeInterval]
   );
 
-  // Triggered once the DJ finishes speaking: starts/resumes the incoming track and fades into full volume within ~1s
+  // Only called AFTER intro speech finishes: starts/resumes the next track and fades into full volume within ~1s
   const fadeIntoFullVolumeAfterSpeech = useCallback(
     async (genAtStart, durationMsToFade = POST_SPEECH_FADE_IN_MS) => {
       if (genAtStart !== sessionGenerationRef.current) return;
 
       stopFadeInterval();
       isFadingInRef.current = true;
-      isHoldingIntroPauseRef.current = false;
+      introHoldActiveRef.current = false;
       waitingForBridgeIntroTrackRef.current = false;
       pendingBridgeIntroTrackRef.current = null;
 
@@ -280,6 +282,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     async (showSkipNotice = true) => {
       sessionGenerationRef.current += 1;
       outroSpeakingRef.current = false;
+      introHoldActiveRef.current = false;
       waitingForBridgeIntroTrackRef.current = false;
       pendingBridgeIntroTrackRef.current = null;
       voiceService.stop();
@@ -306,7 +309,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       if (
         !speaking &&
         !outroSpeakingRef.current &&
-        !isHoldingIntroPauseRef.current &&
+        !introHoldActiveRef.current &&
         !waitingForBridgeIntroTrackRef.current &&
         !isFadingInRef.current
       ) {
@@ -338,7 +341,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     };
   }, [trackIdentity, positionMs, effectiveDur]);
 
-  // Track change: hold next track paused while intro commentary plays on natural Bridge / Beginning transitions
+  // Keep incoming track paused while intro commentary plays on natural Bridge / Beginning transitions
   useEffect(() => {
     if (!trackIdentity) return;
     if (prevTrackIdRef.current && prevTrackIdRef.current !== trackIdentity) {
@@ -363,23 +366,30 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       if (shouldDeliverIntro) {
         waitingForBridgeIntroTrackRef.current = false;
         pendingBridgeIntroTrackRef.current = null;
-        isHoldingIntroPauseRef.current = true;
+        introHoldActiveRef.current = true;
         setIsPlaying(false);
         setSkipSilenceActive(false);
         setSlotPhase("intro");
         setCueKey(`${trackIdentity}:intro`);
         setCommentaryReadyForCue(true);
-      } else if (!finishedNaturally && !isHoldingIntroPauseRef.current) {
+      } else if (!finishedNaturally && !introHoldActiveRef.current) {
         dumpCommentaryAndSilence(true);
       } else {
         setSkipSilenceActive(false);
-        if (!isHoldingIntroPauseRef.current) {
+        if (!introHoldActiveRef.current) {
           setCommentaryReadyForCue(false);
         }
       }
     }
     prevTrackIdRef.current = trackIdentity;
   }, [trackIdentity, dumpCommentaryAndSilence, setIsPlaying]);
+
+  // Ensure incoming track stays paused until intro speech finishes
+  useEffect(() => {
+    if (introHoldActiveRef.current && isPlaying) {
+      setIsPlaying(false);
+    }
+  }, [introHoldActiveRef, isPlaying, setIsPlaying]);
 
   // 1. Final 30s before track finishes: build commentary in background
   useEffect(() => {
@@ -536,20 +546,29 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
   ]);
 
   const speakCommentarySegment = useCallback(
-    async (textToSpeak, { isIntro = false, hasBridgeIntroAfter = false } = {}) => {
+    async (textToSpeak, { isIntro = false, pauseBeforeStartMs = 0 } = {}) => {
       if (!textToSpeak) return;
       const genAtStart = sessionGenerationRef.current;
 
       if (!isIntro) {
         outroSpeakingRef.current = true;
+      } else {
+        introHoldActiveRef.current = true;
+        setIsPlaying(false);
       }
 
       const runSegment = async () => {
         if (genAtStart !== sessionGenerationRef.current) return;
+
+        if (pauseBeforeStartMs > 0) {
+          await sleepMs(pauseBeforeStartMs);
+          if (genAtStart !== sessionGenerationRef.current) return;
+        }
+
         await duckAudioNow();
 
         if (isIntro) {
-          isHoldingIntroPauseRef.current = true;
+          introHoldActiveRef.current = true;
           setIsPlaying(false);
         }
 
@@ -560,11 +579,10 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
             outroSpeakingRef.current = false;
           }
           if (genAtStart === sessionGenerationRef.current) {
-            if (hasBridgeIntroAfter) {
-              await sleepMs(BETWEEN_SEGMENTS_PAUSE_MS);
-            } else if (isIntro) {
+            if (isIntro) {
+              // Intro finished speaking: now start next track and fade into full volume within ~1s
               await fadeIntoFullVolumeAfterSpeech(genAtStart, POST_SPEECH_FADE_IN_MS);
-            } else if (!outroSpeakingRef.current) {
+            } else if (!outroSpeakingRef.current && !introHoldActiveRef.current) {
               await restoreAudioNow(false);
             }
           }
@@ -597,10 +615,9 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     if (spokenOutrosRef.current.has(outroKey)) return;
 
     spokenOutrosRef.current.add(outroKey);
-    const mode = resolveEffectiveTiming(getSavedDjConfig().commentaryTiming, trackIdentity);
     speakCommentarySegment(commentaryState.text, {
       isIntro: false,
-      hasBridgeIntroAfter: mode === "Bridge (Both Outro & Intro)"
+      pauseBeforeStartMs: 0
     });
   }, [
     autoSpeakEnabled,
@@ -612,7 +629,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     speakCommentarySegment
   ]);
 
-  // Speak intro only after any outro speech finishes and the incoming track's intro commentary is ready
+  // Speak intro after a brief breath once the incoming track's intro commentary is ready
   useEffect(() => {
     if (
       !autoSpeakEnabled ||
@@ -632,7 +649,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     spokenIntrosRef.current.add(introKey);
     speakCommentarySegment(commentaryState.text, {
       isIntro: true,
-      hasBridgeIntroAfter: false
+      pauseBeforeStartMs: BETWEEN_SEGMENTS_PAUSE_MS
     });
   }, [
     autoSpeakEnabled,
@@ -655,7 +672,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     if (!commentaryState.text || !commentaryState.isRealCommentary) return;
     await speakCommentarySegment(commentaryState.text, {
       isIntro: slotPhase === "intro",
-      hasBridgeIntroAfter: false
+      pauseBeforeStartMs: 0
     });
   }, [
     isDjSpeaking,
