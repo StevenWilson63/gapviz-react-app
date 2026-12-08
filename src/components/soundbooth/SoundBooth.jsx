@@ -109,7 +109,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
   const {
     currentTrack,
     isPlaying,
-    setIsPlaying,
+    setDjHoldPlayback,
     positionMs,
     durationMs,
     volume,
@@ -219,6 +219,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     [setVolume, stopFadeInterval]
   );
 
+  // Releases DJ pause hold and fades into full volume only after intro speech finishes
   const fadeIntoFullVolumeAfterSpeech = useCallback(
     async (genAtStart, durationMsToFade = POST_SPEECH_FADE_IN_MS) => {
       if (genAtStart !== sessionGenerationRef.current) return;
@@ -232,7 +233,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       const startVol = getDuckedLevel();
       isDuckingRef.current = true;
       await setVolume(startVol);
-      setIsPlaying(true);
+      await setDjHoldPlayback(false);
 
       const steps = 8;
       const stepMs = Math.max(80, Math.round(durationMsToFade / steps));
@@ -252,20 +253,23 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
           stopFadeInterval();
           isDuckingRef.current = false;
           await setVolume(targetVol);
-          setIsPlaying(true);
         }
       }, stepMs);
     },
-    [getDuckedLevel, setVolume, setIsPlaying, stopFadeInterval]
+    [getDuckedLevel, setVolume, setDjHoldPlayback, stopFadeInterval]
   );
 
   const dumpCommentaryAndSilence = useCallback(
     async (showSkipNotice = true) => {
       sessionGenerationRef.current += 1;
       outroSpeakingRef.current = false;
+      const wasHeld = introHoldActiveRef.current;
       introHoldActiveRef.current = false;
       waitingForBridgeIntroTrackRef.current = false;
       voiceService.stop();
+      if (wasHeld) {
+        await setDjHoldPlayback(false);
+      }
       await restoreAudioNow(true);
       setCommentaryReadyForCue(false);
       setCueKey("");
@@ -274,7 +278,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         setSkipSilenceActive(true);
       }
     },
-    [restoreAudioNow]
+    [restoreAudioNow, setDjHoldPlayback]
   );
 
   useEffect(() => {
@@ -346,7 +350,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       if (shouldDeliverIntro) {
         waitingForBridgeIntroTrackRef.current = false;
         introHoldActiveRef.current = true;
-        setIsPlaying(false);
+        setDjHoldPlayback(true);
         setSkipSilenceActive(false);
         setSlotPhase("intro");
         setCueKey(`${trackIdentity}:intro`);
@@ -361,13 +365,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       }
     }
     prevTrackIdRef.current = trackIdentity;
-  }, [trackIdentity, dumpCommentaryAndSilence, setIsPlaying]);
-
-  useEffect(() => {
-    if (introHoldActiveRef.current && isPlaying) {
-      setIsPlaying(false);
-    }
-  }, [introHoldActiveRef, isPlaying, setIsPlaying]);
+  }, [trackIdentity, dumpCommentaryAndSilence, setDjHoldPlayback]);
 
   useEffect(() => {
     if (!trackIdentity || !effectiveDur || effectiveDur <= PREP_WINDOW_MS) return;
@@ -476,7 +474,8 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       ...prev,
       personaLabel: resolvedPersona.label,
       loading: true,
-      isRealCommentary: false
+      isRealCommentary: false,
+      cueKey: currentCueSnapshot
     }));
 
     fetchTrackCommentary(currentTrack, {
@@ -541,7 +540,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
   ]);
 
   const speakCommentarySegment = useCallback(
-    async (textToSpeak, { isIntro = false, pauseBeforeStartMs = 0 } = {}) => {
+    async (textToSpeak, { isIntro = false, pauseBeforeStartMs = 0, expectedCueKey = "" } = {}) => {
       if (!textToSpeak) return;
       const genAtStart = sessionGenerationRef.current;
 
@@ -549,25 +548,42 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         outroSpeakingRef.current = true;
       } else {
         introHoldActiveRef.current = true;
-        setIsPlaying(false);
+        await setDjHoldPlayback(true);
       }
 
       const runSegment = async () => {
-        if (genAtStart !== sessionGenerationRef.current) return;
+        if (genAtStart !== sessionGenerationRef.current) {
+          if (isIntro) {
+            introHoldActiveRef.current = false;
+            await setDjHoldPlayback(false);
+          }
+          return;
+        }
 
         if (pauseBeforeStartMs > 0) {
           await sleepMs(pauseBeforeStartMs);
-          if (genAtStart !== sessionGenerationRef.current) return;
+          if (genAtStart !== sessionGenerationRef.current) {
+            if (isIntro) {
+              introHoldActiveRef.current = false;
+              await setDjHoldPlayback(false);
+            }
+            return;
+          }
         }
 
         await duckAudioNow();
 
         if (isIntro) {
           introHoldActiveRef.current = true;
-          setIsPlaying(false);
+          await setDjHoldPlayback(true);
         }
 
         try {
+          if (expectedCueKey && genAtStart === sessionGenerationRef.current) {
+            setCommentaryState((prev) =>
+              prev.cueKey === expectedCueKey ? { ...prev, text: textToSpeak } : prev
+            );
+          }
           await voiceService.speakCommentary(textToSpeak);
         } finally {
           if (!isIntro) {
@@ -583,13 +599,10 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         }
       };
 
-      const chainedPromise = activeSpeechPromiseRef.current
-        .catch(() => {})
-        .then(runSegment);
-      activeSpeechPromiseRef.current = chainedPromise;
-      return chainedPromise;
+      activeSpeechPromiseRef.current = runSegment();
+      return activeSpeechPromiseRef.current;
     },
-    [duckAudioNow, fadeIntoFullVolumeAfterSpeech, restoreAudioNow, setIsPlaying]
+    [duckAudioNow, fadeIntoFullVolumeAfterSpeech, restoreAudioNow, setDjHoldPlayback]
   );
 
   useEffect(() => {
@@ -610,7 +623,8 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     spokenOutrosRef.current.add(outroKey);
     speakCommentarySegment(commentaryState.text, {
       isIntro: false,
-      pauseBeforeStartMs: 0
+      pauseBeforeStartMs: 0,
+      expectedCueKey: commentaryState.cueKey
     });
   }, [
     autoSpeakEnabled,
@@ -618,6 +632,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     commentaryState.loading,
     commentaryState.isRealCommentary,
     commentaryState.text,
+    commentaryState.cueKey,
     trackIdentity,
     speakCommentarySegment
   ]);
@@ -641,7 +656,8 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     spokenIntrosRef.current.add(introKey);
     speakCommentarySegment(commentaryState.text, {
       isIntro: true,
-      pauseBeforeStartMs: BETWEEN_SEGMENTS_PAUSE_MS
+      pauseBeforeStartMs: BETWEEN_SEGMENTS_PAUSE_MS,
+      expectedCueKey: commentaryState.cueKey
     });
   }, [
     autoSpeakEnabled,
@@ -649,6 +665,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     commentaryState.loading,
     commentaryState.isRealCommentary,
     commentaryState.text,
+    commentaryState.cueKey,
     slotPhase,
     trackIdentity,
     speakCommentarySegment
@@ -658,20 +675,22 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     if (isDjSpeaking) {
       voiceService.stop();
       await restoreAudioNow(true);
-      setIsPlaying(true);
+      await setDjHoldPlayback(false);
       return;
     }
     if (!commentaryState.text || !commentaryState.isRealCommentary) return;
     await speakCommentarySegment(commentaryState.text, {
       isIntro: slotPhase === "intro",
-      pauseBeforeStartMs: 0
+      pauseBeforeStartMs: 0,
+      expectedCueKey: commentaryState.cueKey
     });
   }, [
     isDjSpeaking,
     commentaryState.text,
     commentaryState.isRealCommentary,
+    commentaryState.cueKey,
     restoreAudioNow,
-    setIsPlaying,
+    setDjHoldPlayback,
     speakCommentarySegment,
     slotPhase
   ]);
@@ -688,7 +707,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         waitingForBridgeIntroTrackRef.current = false;
         voiceService.stop();
         restoreAudioNow(true);
-        setIsPlaying(true);
+        setDjHoldPlayback(false);
       }
       return next;
     });

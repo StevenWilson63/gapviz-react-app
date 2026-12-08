@@ -116,9 +116,10 @@ const loadSavedPlaybackState = () => {
       parsed.queueMeta && typeof parsed.queueMeta === "object" && Array.isArray(parsed.queueMeta.tracks)
         ? {
             name: parsed.queueMeta.name || "Library Queue",
-            platforms: Array.isArray(parsed.queueMeta.platforms) && parsed.queueMeta.platforms.length > 0
-              ? parsed.queueMeta.platforms
-              : [{ name: "Spotify", icon: "🟢" }],
+            platforms:
+              Array.isArray(parsed.queueMeta.platforms) && parsed.queueMeta.platforms.length > 0
+                ? parsed.queueMeta.platforms
+                : [{ name: "Spotify", icon: "🟢" }],
             tracks: parsed.queueMeta.tracks
           }
         : DEFAULT_QUEUE_META;
@@ -173,9 +174,10 @@ const persistPlaybackState = (track, qMeta, qIndex) => {
       },
       queueMeta: {
         name: qMeta?.name || "Library Queue",
-        platforms: Array.isArray(qMeta?.platforms) && qMeta.platforms.length > 0
-          ? qMeta.platforms
-          : [{ name: "Spotify", icon: "🟢" }],
+        platforms:
+          Array.isArray(qMeta?.platforms) && qMeta.platforms.length > 0
+            ? qMeta.platforms
+            : [{ name: "Spotify", icon: "🟢" }],
         tracks: compactTracks
       },
       queueIndex: typeof qIndex === "number" ? qIndex : 0,
@@ -205,11 +207,12 @@ export function PlayerProvider({ children }) {
 
   const [currentTrack, setCurrentTrack] = useState(initialStateRef.current.currentTrack);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [isDjHolding, setIsDjHolding] = useState(false);
   const [positionMs, setPositionMs] = useState(0);
   const [durationMs, setDurationMs] = useState(initialStateRef.current.durationMs);
   const [volume, setVolumeState] = useState(initialVolumeRef.current);
   const [isShuffled, setIsShuffled] = useState(false);
-  const [repeatMode, setRepeatMode] = useState("off"); // 'off' | 'context' | 'track'
+  const [repeatMode, setRepeatMode] = useState("off");
   const [queueMeta, setQueueMeta] = useState(initialStateRef.current.queueMeta);
   const [queueIndex, setQueueIndex] = useState(initialStateRef.current.queueIndex);
   const [lastPlaybackRoute, setLastPlaybackRoute] = useState(null);
@@ -222,6 +225,7 @@ export function PlayerProvider({ children }) {
   const deviceIdRef = useRef(null);
   const currentTrackRef = useRef(currentTrack);
   const isPlayingRef = useRef(isPlaying);
+  const djHoldRef = useRef(false);
   const repeatModeRef = useRef(repeatMode);
   const isShuffledRef = useRef(isShuffled);
   const queueMetaRef = useRef(queueMeta);
@@ -275,7 +279,7 @@ export function PlayerProvider({ children }) {
   }, [currentTrack, queueMeta, queueIndex]);
 
   const triggerEndOfTrack = useCallback(() => {
-    if (advancingRef.current) return;
+    if (advancingRef.current || djHoldRef.current) return;
     advancingRef.current = true;
     setTimeout(() => {
       playNextRef.current?.();
@@ -320,7 +324,7 @@ export function PlayerProvider({ children }) {
           try {
             await player.setVolume(initialVolumeRef.current);
             await transferSpotifyPlayback(device_id, false);
-          } catch (e) {
+          } catch {
             // Safe to ignore until playback starts
           }
         });
@@ -364,7 +368,8 @@ export function PlayerProvider({ children }) {
             sdkTrackUri &&
             prevSdkUri !== sdkTrackUri &&
             maxSeenPosMsRef.current > 0 &&
-            isPlayingRef.current
+            isPlayingRef.current &&
+            !djHoldRef.current
           ) {
             lastSdkTrackUriRef.current = sdkTrackUri;
             maxSeenPosMsRef.current = 0;
@@ -381,12 +386,18 @@ export function PlayerProvider({ children }) {
             effectiveDur > 0 &&
             (sdkPos >= effectiveDur - 1500 || maxSeenPosMsRef.current >= effectiveDur - 1500);
 
-          if (state.paused && nearEnd && isPlayingRef.current && !isTogglingRef.current) {
+          if (
+            state.paused &&
+            nearEnd &&
+            isPlayingRef.current &&
+            !isTogglingRef.current &&
+            !djHoldRef.current
+          ) {
             triggerEndOfTrack();
             return;
           }
 
-          if (!isTogglingRef.current) {
+          if (!isTogglingRef.current && !djHoldRef.current) {
             setIsPlaying(!state.paused);
           }
         });
@@ -425,6 +436,51 @@ export function PlayerProvider({ children }) {
       }
     };
   }, [connectionEpoch, triggerEndOfTrack]);
+
+  // Actually pauses/resumes Spotify playback when DJ speech holds or releases a track
+  const setDjHoldPlayback = useCallback(async (shouldHold) => {
+    djHoldRef.current = Boolean(shouldHold);
+    setIsDjHolding(Boolean(shouldHold));
+
+    if (shouldHold) {
+      isTogglingRef.current = true;
+      setIsPlaying(false);
+      isPlayingRef.current = false;
+      try {
+        if (sdkPlayerRef.current?.pause) {
+          await sdkPlayerRef.current.pause();
+        }
+        await pauseSpotifyPlayback(deviceIdRef.current);
+      } catch (err) {
+        console.warn(">>> [PlayerContext] DJ hold pause warning:", err?.message || err);
+      } finally {
+        setTimeout(() => {
+          isTogglingRef.current = false;
+        }, 250);
+      }
+      return;
+    }
+
+    isTogglingRef.current = true;
+    advancingRef.current = false;
+    setIsPlaying(true);
+    isPlayingRef.current = true;
+    try {
+      if (sdkPlayerRef.current?.activateElement) {
+        await sdkPlayerRef.current.activateElement();
+      }
+      if (sdkPlayerRef.current?.resume) {
+        await sdkPlayerRef.current.resume();
+      }
+      await resumeSpotifyPlayback(deviceIdRef.current);
+    } catch (err) {
+      console.warn(">>> [PlayerContext] DJ hold resume warning:", err?.message || err);
+    } finally {
+      setTimeout(() => {
+        isTogglingRef.current = false;
+      }, 250);
+    }
+  }, []);
 
   const hydrateTrackArtwork = useCallback(async (trackKey, uri, existingArt) => {
     if (existingArt || !uri) return;
@@ -492,8 +548,11 @@ export function PlayerProvider({ children }) {
     (track, contextOptions = {}) => {
       if (!track) return;
 
+      djHoldRef.current = false;
+      setIsDjHolding(false);
       advancingRef.current = false;
       maxSeenPosMsRef.current = 0;
+
       const resolvedUri = resolveSpotifyUri(track) || track.uri || null;
       if (resolvedUri) {
         lastSdkTrackUriRef.current = resolvedUri;
@@ -550,6 +609,8 @@ export function PlayerProvider({ children }) {
   const togglePlay = useCallback(async () => {
     if (isTogglingRef.current) return;
     isTogglingRef.current = true;
+    djHoldRef.current = false;
+    setIsDjHolding(false);
 
     const nextPlaying = !isPlayingRef.current;
     setIsPlaying(nextPlaying);
@@ -561,13 +622,13 @@ export function PlayerProvider({ children }) {
       }
 
       if (!nextPlaying) {
-        if (sdkPlayerRef.current && spotifyPlayerReady) {
+        if (sdkPlayerRef.current) {
           await sdkPlayerRef.current.pause();
         }
         await pauseSpotifyPlayback(deviceIdRef.current);
       } else {
         advancingRef.current = false;
-        if (sdkPlayerRef.current && spotifyPlayerReady) {
+        if (sdkPlayerRef.current) {
           await sdkPlayerRef.current.resume();
         }
         await resumeSpotifyPlayback(deviceIdRef.current);
@@ -580,7 +641,7 @@ export function PlayerProvider({ children }) {
         isTogglingRef.current = false;
       }, 250);
     }
-  }, [spotifyPlayerReady]);
+  }, []);
 
   const seekToMs = useCallback(async (targetMs) => {
     const dur = durationMsRef.current;
@@ -634,7 +695,10 @@ export function PlayerProvider({ children }) {
     (nextIdx) => {
       const tracks = queueMetaRef.current.tracks || [];
       if (!tracks.length) return;
+      djHoldRef.current = false;
+      setIsDjHolding(false);
       maxSeenPosMsRef.current = 0;
+
       const clamped = Math.max(0, Math.min(nextIdx, tracks.length - 1));
       const target = tracks[clamped];
       const resolvedUri = resolveSpotifyUri(target) || target.uri || null;
@@ -730,8 +794,11 @@ export function PlayerProvider({ children }) {
   }, [playNext]);
 
   const playPrevious = useCallback(async () => {
+    djHoldRef.current = false;
+    setIsDjHolding(false);
     advancingRef.current = false;
     maxSeenPosMsRef.current = 0;
+
     if (repeatModeRef.current === "track") {
       setPositionMs(0);
       positionMsRef.current = 0;
@@ -758,7 +825,7 @@ export function PlayerProvider({ children }) {
   }, [selectQueueIndex, executeSpotifyTrackPlay]);
 
   useEffect(() => {
-    if (!isPlaying) return undefined;
+    if (!isPlaying || isDjHolding) return undefined;
     const interval = setInterval(() => {
       setPositionMs((prev) => {
         const dur = durationMsRef.current;
@@ -772,7 +839,7 @@ export function PlayerProvider({ children }) {
       });
     }, 1000);
     return () => clearInterval(interval);
-  }, [isPlaying, triggerEndOfTrack]);
+  }, [isPlaying, isDjHolding, triggerEndOfTrack]);
 
   return (
     <PlayerContext.Provider
@@ -780,6 +847,8 @@ export function PlayerProvider({ children }) {
         currentTrack,
         isPlaying,
         setIsPlaying,
+        isDjHolding,
+        setDjHoldPlayback,
         positionMs,
         durationMs,
         volume,
