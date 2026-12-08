@@ -168,7 +168,8 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
   const waitingForBridgeIntroTrackRef = useRef(false);
   const introHoldActiveRef = useRef(false);
   const outroSpeakingRef = useRef(false);
-  const activeSpeechPromiseRef = useRef(Promise.resolve());
+  const outroSpeechPromiseRef = useRef(Promise.resolve());
+  const introSpeechPromiseRef = useRef(Promise.resolve());
   const prevTrackIdRef = useRef("");
   const lastPlaybackStateRef = useRef({ trackId: "", posMs: 0, durMs: 0 });
   const prepTriggeredForTrackRef = useRef("");
@@ -177,6 +178,14 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
   const spokenOutrosRef = useRef(new Set());
   const spokenIntrosRef = useRef(new Set());
   const sessionGenerationRef = useRef(0);
+  const transitionTimerRef = useRef(null);
+
+  const clearTransitionTimer = useCallback(() => {
+    if (transitionTimerRef.current) {
+      clearTimeout(transitionTimerRef.current);
+      transitionTimerRef.current = null;
+    }
+  }, []);
 
   const stopFadeInterval = useCallback(() => {
     if (fadeIntervalRef.current) {
@@ -219,7 +228,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     [setVolume, stopFadeInterval]
   );
 
-  // Releases DJ pause hold and fades into full volume only after intro speech finishes
   const fadeIntoFullVolumeAfterSpeech = useCallback(
     async (genAtStart, durationMsToFade = POST_SPEECH_FADE_IN_MS) => {
       if (genAtStart !== sessionGenerationRef.current) return;
@@ -261,6 +269,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
 
   const dumpCommentaryAndSilence = useCallback(
     async (showSkipNotice = true) => {
+      clearTransitionTimer();
       sessionGenerationRef.current += 1;
       outroSpeakingRef.current = false;
       const wasHeld = introHoldActiveRef.current;
@@ -278,7 +287,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         setSkipSilenceActive(true);
       }
     },
-    [restoreAudioNow, setDjHoldPlayback]
+    [clearTransitionTimer, restoreAudioNow, setDjHoldPlayback]
   );
 
   useEffect(() => {
@@ -302,10 +311,11 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     });
     return () => {
       unsubscribe();
+      clearTransitionTimer();
       stopFadeInterval();
       voiceService.stop();
     };
-  }, [restoreAudioNow, stopFadeInterval]);
+  }, [clearTransitionTimer, restoreAudioNow, stopFadeInterval]);
 
   useEffect(() => {
     if (volume > 0 && !isDuckingRef.current && !isFadingInRef.current) {
@@ -325,9 +335,11 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     };
   }, [trackIdentity, positionMs, effectiveDur]);
 
+  // Wait for any active outro speech to finish before revealing and speaking the incoming track's intro
   useEffect(() => {
     if (!trackIdentity) return;
     if (prevTrackIdRef.current && prevTrackIdRef.current !== trackIdentity) {
+      clearTransitionTimer();
       const prev = lastPlaybackStateRef.current;
       const hadOutroTriggeredOnPrev = outroTriggeredForTrackRef.current === prevTrackIdRef.current;
       const finishedNaturally =
@@ -352,9 +364,26 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         introHoldActiveRef.current = true;
         setDjHoldPlayback(true);
         setSkipSilenceActive(false);
-        setSlotPhase("intro");
-        setCueKey(`${trackIdentity}:intro`);
-        setCommentaryReadyForCue(true);
+
+        const activateIntroAfterOutroFinishes = async () => {
+          // Allow in-flight outro speech to finish naturally; cap wait at 15s for safety
+          await Promise.race([
+            outroSpeechPromiseRef.current.catch(() => {}),
+            sleepMs(15000)
+          ]);
+          if (prevTrackIdRef.current !== trackIdentity) return;
+          setSlotPhase("intro");
+          setCueKey(`${trackIdentity}:intro`);
+          setCommentaryReadyForCue(true);
+        };
+
+        if (outroSpeakingRef.current) {
+          activateIntroAfterOutroFinishes();
+        } else {
+          setSlotPhase("intro");
+          setCueKey(`${trackIdentity}:intro`);
+          setCommentaryReadyForCue(true);
+        }
       } else if (!finishedNaturally && !introHoldActiveRef.current) {
         dumpCommentaryAndSilence(true);
       } else {
@@ -365,8 +394,9 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       }
     }
     prevTrackIdRef.current = trackIdentity;
-  }, [trackIdentity, dumpCommentaryAndSilence, setDjHoldPlayback]);
+  }, [trackIdentity, clearTransitionTimer, dumpCommentaryAndSilence, setDjHoldPlayback]);
 
+  // 1. Final 30s before track finishes: warm both intro & outro for current track and next upcoming track
   useEffect(() => {
     if (!trackIdentity || !effectiveDur || effectiveDur <= PREP_WINDOW_MS) return;
     const remainingMs = effectiveDur - positionMs;
@@ -375,8 +405,10 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     if (inFinalThirtySeconds && prepTriggeredForTrackRef.current !== trackIdentity) {
       prepTriggeredForTrackRef.current = trackIdentity;
       setSkipSilenceActive(false);
-      setSlotPhase("outro");
-      setCueKey(`${trackIdentity}:outro`);
+      if (!outroSpeakingRef.current && slotPhase !== "intro") {
+        setSlotPhase("outro");
+        setCueKey(`${trackIdentity}:outro`);
+      }
       setCommentaryReadyForCue(true);
 
       const persona = getActiveDjPersona();
@@ -405,8 +437,9 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         });
       }
     }
-  }, [trackIdentity, positionMs, effectiveDur, currentTrack, queueMeta]);
+  }, [trackIdentity, positionMs, effectiveDur, currentTrack, queueMeta, slotPhase]);
 
+  // 2. ~5s before end of track: duck music immediately and cue outro speech
   useEffect(() => {
     if (!trackIdentity || !effectiveDur || effectiveDur <= OUTRO_DUCK_WINDOW_MS) return;
     if (!autoSpeakEnabled || skipSilenceActive || !commentaryReadyForCue) return;
@@ -435,6 +468,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     duckAudioNow
   ]);
 
+  // Fetch commentary for active cue / question — never overwrite outro text while outro is still speaking
   useEffect(() => {
     if (!isOpen || !currentTrack) return undefined;
 
@@ -455,14 +489,23 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     }
 
     if ((!commentaryReadyForCue || !cueKey) && !activeQuestion) {
-      setCommentaryState({
-        text: "Standby — commentary will start building in the final 30 seconds of this track.",
-        source: "SoundBooth",
-        personaLabel: resolvedPersona.label,
-        loading: false,
-        isRealCommentary: false,
-        cueKey: ""
+      setCommentaryState((prev) => {
+        if (outroSpeakingRef.current && prev.isRealCommentary) {
+          return prev;
+        }
+        return {
+          text: "Standby — commentary will start building in the final 30 seconds of this track.",
+          source: "SoundBooth",
+          personaLabel: resolvedPersona.label,
+          loading: false,
+          isRealCommentary: false,
+          cueKey: ""
+        };
       });
+      return undefined;
+    }
+
+    if (outroSpeakingRef.current && slotPhase === "intro" && !activeQuestion) {
       return undefined;
     }
 
@@ -552,31 +595,45 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       }
 
       const runSegment = async () => {
-        if (genAtStart !== sessionGenerationRef.current) {
-          if (isIntro) {
-            introHoldActiveRef.current = false;
-            await setDjHoldPlayback(false);
+        if (!isIntro) {
+          // Outro runs immediately without interrupting or being aborted by incoming track events
+          await duckAudioNow();
+          try {
+            if (expectedCueKey) {
+              setCommentaryState((prev) =>
+                prev.cueKey === expectedCueKey ? { ...prev, text: textToSpeak } : prev
+              );
+            }
+            await voiceService.speakCommentary(textToSpeak);
+          } finally {
+            outroSpeakingRef.current = false;
+            if (!introHoldActiveRef.current && !waitingForBridgeIntroTrackRef.current) {
+              await restoreAudioNow(false);
+            }
           }
+          return;
+        }
+
+        // Intro waits for any outro speech to finish first, then speaks the exact intro text in the box
+        await outroSpeechPromiseRef.current.catch(() => {});
+        if (genAtStart !== sessionGenerationRef.current) {
+          introHoldActiveRef.current = false;
+          await setDjHoldPlayback(false);
           return;
         }
 
         if (pauseBeforeStartMs > 0) {
           await sleepMs(pauseBeforeStartMs);
           if (genAtStart !== sessionGenerationRef.current) {
-            if (isIntro) {
-              introHoldActiveRef.current = false;
-              await setDjHoldPlayback(false);
-            }
+            introHoldActiveRef.current = false;
+            await setDjHoldPlayback(false);
             return;
           }
         }
 
         await duckAudioNow();
-
-        if (isIntro) {
-          introHoldActiveRef.current = true;
-          await setDjHoldPlayback(true);
-        }
+        introHoldActiveRef.current = true;
+        await setDjHoldPlayback(true);
 
         try {
           if (expectedCueKey && genAtStart === sessionGenerationRef.current) {
@@ -586,25 +643,24 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
           }
           await voiceService.speakCommentary(textToSpeak);
         } finally {
-          if (!isIntro) {
-            outroSpeakingRef.current = false;
-          }
           if (genAtStart === sessionGenerationRef.current) {
-            if (isIntro) {
-              await fadeIntoFullVolumeAfterSpeech(genAtStart, POST_SPEECH_FADE_IN_MS);
-            } else if (!outroSpeakingRef.current && !introHoldActiveRef.current) {
-              await restoreAudioNow(false);
-            }
+            await fadeIntoFullVolumeAfterSpeech(genAtStart, POST_SPEECH_FADE_IN_MS);
           }
         }
       };
 
-      activeSpeechPromiseRef.current = runSegment();
-      return activeSpeechPromiseRef.current;
+      if (!isIntro) {
+        outroSpeechPromiseRef.current = runSegment();
+        return outroSpeechPromiseRef.current;
+      }
+
+      introSpeechPromiseRef.current = runSegment();
+      return introSpeechPromiseRef.current;
     },
     [duckAudioNow, fadeIntoFullVolumeAfterSpeech, restoreAudioNow, setDjHoldPlayback]
   );
 
+  // Speak outro at ~5s remaining
   useEffect(() => {
     if (
       !autoSpeakEnabled ||
@@ -612,6 +668,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       commentaryState.loading ||
       !commentaryState.isRealCommentary ||
       !commentaryState.text ||
+      slotPhase !== "outro" ||
       outroTriggeredForTrackRef.current !== trackIdentity
     ) {
       return;
@@ -633,10 +690,12 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     commentaryState.isRealCommentary,
     commentaryState.text,
     commentaryState.cueKey,
+    slotPhase,
     trackIdentity,
     speakCommentarySegment
   ]);
 
+  // Speak intro only after intro commentary is active and outro speech has finished
   useEffect(() => {
     if (
       !autoSpeakEnabled ||
@@ -645,7 +704,8 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       !commentaryState.isRealCommentary ||
       !commentaryState.text ||
       slotPhase !== "intro" ||
-      !trackIdentity
+      !trackIdentity ||
+      commentaryState.cueKey !== `${trackIdentity}:intro`
     ) {
       return;
     }
