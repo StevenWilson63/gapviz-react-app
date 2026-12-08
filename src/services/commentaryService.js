@@ -54,6 +54,9 @@ export const getActiveDjPersona = (explicitPersona) => {
   return PERSONA_MAP[normalized] || PERSONA_MAP.curator;
 };
 
+export const resolvePersonaForTrack = (_track, explicitPersona) =>
+  getActiveDjPersona(explicitPersona);
+
 const normalizeSlotPhase = (slotPhase) => {
   const raw = String(slotPhase || "outro").toLowerCase();
   return raw === "intro" ? "intro" : "outro";
@@ -256,7 +259,6 @@ const buildSlotCommentary = (track, persona, slotPhase, mbContext, wikiFacts) =>
     };
   }
 
-  // Outro: distinct closing fact/angle as the song finishes
   const detailNote = mbContext?.disambiguation
     ? ` (noted as ${mbContext.disambiguation})`
     : "";
@@ -370,7 +372,6 @@ export async function fetchTrackCommentary(track, options = {}) {
   return result;
 }
 
-// Warm cache for both intro and outro without blocking UI
 export function prefetchTrackBothSlots(track, options = {}) {
   if (!track || (!track.title && !track.artist)) return Promise.resolve([]);
   return Promise.allSettled([

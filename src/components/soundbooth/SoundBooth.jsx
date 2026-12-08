@@ -1,5 +1,3 @@
-// SoundBooth.jsx
-
 // src/components/soundbooth/SoundBooth.jsx
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
@@ -221,7 +219,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     [setVolume, stopFadeInterval]
   );
 
-  // Only called AFTER intro speech finishes: starts/resumes the next track and fades into full volume within ~1s
   const fadeIntoFullVolumeAfterSpeech = useCallback(
     async (genAtStart, durationMsToFade = POST_SPEECH_FADE_IN_MS) => {
       if (genAtStart !== sessionGenerationRef.current) return;
@@ -324,7 +321,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     };
   }, [trackIdentity, positionMs, effectiveDur]);
 
-  // Keep incoming track paused while intro commentary introduces the track that just started
   useEffect(() => {
     if (!trackIdentity) return;
     if (prevTrackIdRef.current && prevTrackIdRef.current !== trackIdentity) {
@@ -367,14 +363,12 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     prevTrackIdRef.current = trackIdentity;
   }, [trackIdentity, dumpCommentaryAndSilence, setIsPlaying]);
 
-  // Ensure incoming track stays paused until intro speech finishes
   useEffect(() => {
     if (introHoldActiveRef.current && isPlaying) {
       setIsPlaying(false);
     }
   }, [introHoldActiveRef, isPlaying, setIsPlaying]);
 
-  // 1. Final 30s before track finishes: warm both intro & outro for current track and next upcoming track
   useEffect(() => {
     if (!trackIdentity || !effectiveDur || effectiveDur <= PREP_WINDOW_MS) return;
     const remainingMs = effectiveDur - positionMs;
@@ -387,7 +381,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       setCueKey(`${trackIdentity}:outro`);
       setCommentaryReadyForCue(true);
 
-      const persona = resolvePersonaForTrack(currentTrack);
+      const persona = getActiveDjPersona();
       prefetchTrackBothSlots(currentTrack, {
         persona: persona.id,
         playlistName: queueMeta?.name
@@ -415,7 +409,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     }
   }, [trackIdentity, positionMs, effectiveDur, currentTrack, queueMeta]);
 
-  // 2. ~5s before end of track: duck music immediately and start outro speech
   useEffect(() => {
     if (!trackIdentity || !effectiveDur || effectiveDur <= OUTRO_DUCK_WINDOW_MS) return;
     if (!autoSpeakEnabled || skipSilenceActive || !commentaryReadyForCue) return;
@@ -444,11 +437,10 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     duckAudioNow
   ]);
 
-  // Fetch commentary for active cue / question (intro introduces the current track that just came in)
   useEffect(() => {
     if (!isOpen || !currentTrack) return undefined;
 
-    const resolvedPersona = resolvePersonaForTrack(currentTrack);
+    const resolvedPersona = getActiveDjPersona();
 
     if (skipSilenceActive && !activeQuestion) {
       setCommentaryState({
@@ -600,7 +592,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     [duckAudioNow, fadeIntoFullVolumeAfterSpeech, restoreAudioNow, setIsPlaying]
   );
 
-  // Speak outro at ~5s remaining
   useEffect(() => {
     if (
       !autoSpeakEnabled ||
@@ -631,7 +622,6 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     speakCommentarySegment
   ]);
 
-  // Speak intro after a brief breath once the incoming track's intro commentary is ready
   useEffect(() => {
     if (
       !autoSpeakEnabled ||
@@ -829,12 +819,12 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
           <span className="playlist-icon">🎵</span>
           <div className="playlist-info-text">
             <span className="playlist-label">PLAYLIST</span>
-            <span className="playlist-name">{queueMeta.name}</span>
+            <span className="playlist-name">{queueMeta?.name || "Queue"}</span>
           </div>
         </div>
         <div className="playlist-bar-right">
           <div className="platform-badges">
-            {queueMeta.platforms.map((p, idx) => (
+            {(queueMeta?.platforms || []).map((p, idx) => (
               <span key={idx} title={p.name}>{p.icon}</span>
             ))}
           </div>
@@ -846,13 +836,13 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
 
       <div className="soundbooth-content">
         <img
-          src={currentTrack.artworkUrl}
+          src={currentTrack?.artworkUrl}
           alt="Album Art"
           className="soundbooth-art"
         />
-        <h2 className="soundbooth-song-title">{currentTrack.title}</h2>
-        <p className="soundbooth-artist">{currentTrack.artist}</p>
-        <p className="soundbooth-album">Album: {currentTrack.album}</p>
+        <h2 className="soundbooth-song-title">{currentTrack?.title || "Unknown Track"}</h2>
+        <p className="soundbooth-artist">{currentTrack?.artist || "Unknown Artist"}</p>
+        <p className="soundbooth-album">Album: {currentTrack?.album || "Master Vault"}</p>
       </div>
 
       <div className="soundbooth-progress-container">
@@ -876,7 +866,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
         </div>
         <div className="soundbooth-time-row">
           <span>{formatTime(activePositionMs)}</span>
-          <span>{durationMs > 0 ? formatTime(durationMs) : currentTrack.duration || "4:17"}</span>
+          <span>{durationMs > 0 ? formatTime(durationMs) : currentTrack?.duration || "4:17"}</span>
         </div>
       </div>
 
@@ -1148,9 +1138,9 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
           <div className="soundbooth-queue-drawer">
             <div className="queue-drawer-header">
               <div className="queue-drawer-title-group">
-                <h3>{queueMeta.name}</h3>
+                <h3>{queueMeta?.name || "Queue"}</h3>
                 <span className="queue-subtitle">
-                  {queueMeta.platforms.map((p) => p.icon).join(" ")} Connected Playlist • {queueMeta.tracks.length} Tracks
+                  {(queueMeta?.platforms || []).map((p) => p.icon).join(" ")} Connected Playlist • {(queueMeta?.tracks || []).length} Tracks
                 </span>
               </div>
               <button type="button" className="queue-close-btn" onClick={() => setIsQueueOpen(false)} title="Close Queue">
@@ -1159,7 +1149,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
             </div>
 
             <div className="queue-tracks-list">
-              {queueMeta.tracks.map((track, idx) => {
+              {(queueMeta?.tracks || []).map((track, idx) => {
                 let statusClass = "";
                 if (track.status === "played") statusClass = "track-played";
                 if (track.status === "current") statusClass = "track-current";
