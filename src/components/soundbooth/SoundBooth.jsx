@@ -1,10 +1,12 @@
 // SoundBooth.jsx
 
+// src/components/soundbooth/SoundBooth.jsx
+
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { usePlayer } from "../../context/PlayerContext";
 import {
   fetchTrackCommentary,
-  resolvePersonaForTrack,
+  getActiveDjPersona,
   prefetchTrackBothSlots
 } from "../../services/commentaryService";
 import { voiceService, getSavedDjConfig } from "../../services/voiceService";
