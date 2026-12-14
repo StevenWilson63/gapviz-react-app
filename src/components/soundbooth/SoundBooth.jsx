@@ -134,9 +134,7 @@ function remainingFromClock(clock) {
   return clock.durMs - Math.min(clock.durMs, pos);
 }
 
-// ==== BRIDGE ENGINE START ====================================================
-// Plain (non-React) controller that runs one bridge from "fade out" to "next track at full volume".
-// Everything it needs from the outside world comes through `io`, so the timing logic is easy to test.
+// ==== BRIDGE ENGINE START (DJ starts right as fade-out begins) ==============
 function createBridgeEngine(io) {
   let run = null;
   const live = (r) => run === r && !r.aborted;
@@ -151,7 +149,6 @@ function createBridgeEngine(io) {
     }
   };
 
-  // Time-anchored ramp: always finishes after `ms`, however slow setVolume is
   const rampTo = async (r, to, ms) => {
     const id = ++r.rampId;
     const from = r.vol;
@@ -165,18 +162,26 @@ function createBridgeEngine(io) {
     }
   };
 
-  // Fade the music out over the last 5s, anchored to the track's real remaining time, then pause.
-  const fadeOut = async (r) => {
-    const span = OUTRO_DUCK_WINDOW_MS - END_HOLD_MS;
+  // Fades the outgoing track while allowing DJ speech to start immediately
+  const fadeOutUntilEnd = async (r) => {
+    const span = Math.max(500, OUTRO_DUCK_WINDOW_MS - END_HOLD_MS);
     for (;;) {
       if (!live(r)) return "aborted";
-      if (r.trackChanged) break; // player already rolled on by itself
+      if (r.trackChanged) {
+        if (!r.held) {
+          r.paused = true;
+          r.pausedAt = io.now();
+          r.held = true;
+          await io.hold();
+        }
+        return "ok";
+      }
       const rem = io.getRemainingMs();
       if (rem > OUTRO_DUCK_WINDOW_MS + SEEK_BACK_TOLERANCE_MS) return "cancelled";
       if (rem <= END_HOLD_MS) break;
       if (r.base > 0) {
         const t = clamp(1 - (rem - END_HOLD_MS) / span, 0, 1);
-        const gain = (1 - t) * (1 - t); // perceptually even fade
+        const gain = (1 - t) * (1 - t);
         await setVol(r, r.base * gain);
       }
       await io.sleep(FADE_STEP_MS);
@@ -184,9 +189,12 @@ function createBridgeEngine(io) {
     if (!live(r)) return "aborted";
     await setVol(r, 0);
     if (!live(r)) return "aborted";
-    r.paused = true;
-    r.pausedAt = io.now();
-    await io.hold(); // really pauses Spotify and blocks PlayerContext's auto-advance
+    if (!r.held) {
+      r.paused = true;
+      r.pausedAt = io.now();
+      r.held = true;
+      await io.hold();
+    }
     return "ok";
   };
 
@@ -194,14 +202,13 @@ function createBridgeEngine(io) {
     if (r.advanced || !live(r)) return;
     r.advanced = true;
     if (r.trackChanged) {
-      await io.restartCurrent(); // the player rolled on by itself - rewind the new track to the top
+      await io.restartCurrent();
       if (live(r)) await io.release();
     } else if (r.plan.hasNext) {
-      await io.advance(r.plan); // starts exactly the track the DJ introduced (clears the hold)
+      await io.advance(r.plan);
     }
   };
 
-  // Start the incoming track silently (and, optionally, bring it up to bed level under the DJ)
   const preRoll = (r, withBed = false) => {
     if (r.preroll) return r.preroll;
     r.preroll = (async () => {
@@ -219,7 +226,7 @@ function createBridgeEngine(io) {
   const handoff = async (r) => {
     io.onPhase("handoff");
     if (!willPlay(r)) {
-      await setVol(r, io.getUserVolume()); // end of queue: leave the player paused, volume restored
+      await setVol(r, io.getUserVolume());
       return;
     }
     await preRoll(r, false);
@@ -228,7 +235,7 @@ function createBridgeEngine(io) {
     if (live(r)) await setVol(r, io.getUserVolume());
   };
 
-  const speakSegment = async (r, text, isLast) => {
+  const speakSegment = async (r, text, isLast, fadeTask) => {
     r.speechDone = false;
     const skipped = new Promise((resolve) => {
       r.skipSegment = () => {
@@ -236,6 +243,7 @@ function createBridgeEngine(io) {
         resolve();
       };
     });
+
     const speech = Promise.race([
       Promise.resolve()
         .then(() => io.speak(text))
@@ -245,12 +253,12 @@ function createBridgeEngine(io) {
       r.speechDone = true;
     });
 
-    // Watch the speech clock: as the last words approach, start the next track underneath
     if (isLast && willPlay(r)) {
       (async () => {
         while (live(r) && !r.speechDone) {
           await io.sleep(PREROLL_POLL_MS);
           if (!live(r) || r.speechDone) return;
+          if (fadeTask) await fadeTask;
           const est = io.estimateRemainingSpeechMs();
           if (est !== null && est <= PRE_ROLL_MS) {
             await preRoll(r, true);
@@ -262,20 +270,17 @@ function createBridgeEngine(io) {
 
     await speech;
     r.skipSegment = null;
+    if (fadeTask) await fadeTask;
     if (r.preroll) await r.preroll;
   };
 
   const execute = async (r) => {
     let outcome = "done";
+    let fadeTask = null;
     try {
       io.onPhase("fading");
-      const faded = await fadeOut(r);
-      if (faded === "aborted") return;
-      if (faded === "cancelled") {
-        outcome = "cancelled";
-        await setVol(r, io.getUserVolume());
-        return;
-      }
+      // Start fading the outgoing track immediately, without blocking DJ outro start
+      fadeTask = fadeOutUntilEnd(r);
 
       const segments = [];
       if (r.plan.outro) segments.push({ kind: "outro", get: r.plan.outro });
@@ -284,20 +289,53 @@ function createBridgeEngine(io) {
       for (let i = 0; i < segments.length; i++) {
         if (!live(r)) return;
         const seg = segments[i];
+
+        // If this is an intro segment and the outgoing track hasn't reached hold yet,
+        // wait for the fade/hold so the DJ doesn't introduce the next song before the current one ends
+        if (seg.kind === "intro" && fadeTask) {
+          const fadeResult = await fadeTask;
+          fadeTask = null;
+          if (!live(r)) return;
+          if (fadeResult === "cancelled") {
+            outcome = "cancelled";
+            await setVol(r, io.getUserVolume());
+            return;
+          }
+        }
+
         io.onPhase(seg.kind);
-        const beat = r.spoke
-          ? BETWEEN_SEGMENTS_PAUSE_MS
-          : seg.kind === "intro"
-          ? INTRO_ONLY_BEAT_MS
-          : OUTRO_START_DELAY_MS;
-        const [res] = await Promise.all([withTimeout(seg.get(), SEGMENT_TEXT_WAIT_MS), io.sleep(beat)]);
+        const beat =
+          seg.kind === "outro"
+            ? 0 // Start right as fade-out begins—no silence gap
+            : r.spoke
+            ? BETWEEN_SEGMENTS_PAUSE_MS
+            : INTRO_ONLY_BEAT_MS;
+
+        const [res] = await Promise.all([
+          withTimeout(seg.get(), SEGMENT_TEXT_WAIT_MS),
+          io.sleep(beat)
+        ]);
         if (!live(r)) return;
         if (!res || !res.text) continue;
 
         io.onSegment(seg.kind, res, r.plan);
         if (seg.kind === "intro") r.spokeIntro = true;
-        await speakSegment(r, res.text, i === segments.length - 1);
+
+        const activeFade = seg.kind === "outro" ? fadeTask : null;
+        if (seg.kind === "outro") fadeTask = null;
+        await speakSegment(r, res.text, i === segments.length - 1, activeFade);
         r.spoke = true;
+      }
+
+      if (fadeTask) {
+        const fadeResult = await fadeTask;
+        fadeTask = null;
+        if (!live(r)) return;
+        if (fadeResult === "cancelled") {
+          outcome = "cancelled";
+          await setVol(r, io.getUserVolume());
+          return;
+        }
       }
 
       if (!live(r)) return;
@@ -330,6 +368,7 @@ function createBridgeEngine(io) {
         rampId: 0,
         paused: false,
         pausedAt: 0,
+        held: false,
         advanced: false,
         trackChanged: false,
         spoke: false,
@@ -342,7 +381,6 @@ function createBridgeEngine(io) {
       execute(r);
       return true;
     },
-    // Stop everything. resume=true: if we had paused the old track, un-pause it.
     abort({ restoreVolume = true, resume = false } = {}) {
       const r = run;
       if (!r) return false;
@@ -355,11 +393,9 @@ function createBridgeEngine(io) {
       io.onFinished({ outcome: "aborted", plan: r.plan, spokeIntro: r.spokeIntro });
       return true;
     },
-    // The player changed track on its own (not via our advance)
     notifyTrackChanged() {
       if (run && !run.advanced) run.trackChanged = true;
     },
-    // "Stop Voice" during a bridge = skip the DJ and carry on to the next track
     skipSegment() {
       if (run && run.skipSegment) run.skipSegment();
     },
