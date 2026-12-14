@@ -20,8 +20,8 @@ const TIMING_MODES = ["End of Track", "Beginning of Track", "Bridge (Both Outro 
 // Radio-style bridge timing
 //
 //   T-30s   build outro (+ intro for the next track) in the background
-//   T-5s    music fades out (smooth curve, anchored to the track's real position)
-//   T-0.3s  player is paused (music is already silent) -> playlist can't roll on
+//   T-7.5s  music starts fading out (smooth curve, anchored to the track's real position)
+//   T-2.5s  music is silent -> DJ hold: Spotify is really paused, auto-advance is blocked
 //   T-0     DJ outro                      (skipped in "Beginning of Track" mode)
 //           ...natural breath...
 //           DJ intro for the next track   (skipped in "End of Track" mode)
@@ -29,8 +29,12 @@ const TIMING_MODES = ["End of Track", "Beginning of Track", "Bridge (Both Outro 
 //   DJ stops: next track rises to full user volume within ~1s
 // ---------------------------------------------------------------------------
 const PREP_WINDOW_MS = 30000; // Final 30s build window before track end
-const OUTRO_DUCK_WINDOW_MS = 5000; // Music fades out over the last ~5s of the track
-const END_HOLD_MS = 300; // Pause the player this long before the real end (music is already silent)
+const FADE_OUT_MS = 5000; // Music fades out over 5 seconds...
+// ...ending here. PlayerContext auto-advances ~1.5s before the end, so we must take the hold
+// (setDjHoldPlayback) BEFORE that. The song's last ~2.5s are dropped (already silent after the fade).
+const HOLD_AT_REMAINING_MS = 2500;
+const OUTRO_DUCK_WINDOW_MS = FADE_OUT_MS + HOLD_AT_REMAINING_MS; // fade starts this long before the end
+const END_HOLD_MS = HOLD_AT_REMAINING_MS;
 const SEEK_BACK_TOLERANCE_MS = 1500; // If the user scrubs back during the fade, cancel the bridge
 const OUTRO_START_DELAY_MS = 120; // Tiny beat between track stopping and the DJ speaking
 const INTRO_ONLY_BEAT_MS = 350; // Slightly longer beat when the DJ only does an intro
@@ -180,9 +184,9 @@ function createBridgeEngine(io) {
     if (!live(r)) return "aborted";
     await setVol(r, 0);
     if (!live(r)) return "aborted";
-    io.setPlaying(false);
     r.paused = true;
     r.pausedAt = io.now();
+    await io.hold(); // really pauses Spotify and blocks PlayerContext's auto-advance
     return "ok";
   };
 
@@ -191,12 +195,10 @@ function createBridgeEngine(io) {
     r.advanced = true;
     if (r.trackChanged) {
       await io.restartCurrent(); // the player rolled on by itself - rewind the new track to the top
+      if (live(r)) await io.release();
     } else if (r.plan.hasNext) {
-      await io.playNext();
-    } else {
-      return;
+      await io.advance(r.plan); // starts exactly the track the DJ introduced (clears the hold)
     }
-    if (live(r)) io.setPlaying(true);
   };
 
   // Start the incoming track silently (and, optionally, bring it up to bed level under the DJ)
@@ -305,7 +307,7 @@ function createBridgeEngine(io) {
       outcome = "error";
       if (live(r)) {
         await setVol(r, io.getUserVolume());
-        if (r.paused && !r.advanced) io.setPlaying(true);
+        if (r.paused && !r.advanced) io.release();
       }
     } finally {
       if (run === r) {
@@ -349,7 +351,7 @@ function createBridgeEngine(io) {
       if (r.skipSegment) r.skipSegment();
       io.stopSpeech();
       if (restoreVolume) Promise.resolve(io.setVolume(io.getUserVolume())).catch(() => {});
-      if (resume && r.paused && !r.advanced) io.setPlaying(true);
+      if (resume && r.paused && !r.advanced) io.release();
       io.onFinished({ outcome: "aborted", plan: r.plan, spokeIntro: r.spokeIntro });
       return true;
     },
@@ -432,7 +434,8 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
   const {
     currentTrack,
     isPlaying,
-    setIsPlaying,
+    isDjHolding,
+    setDjHoldPlayback,
     positionMs,
     durationMs,
     volume,
@@ -493,10 +496,13 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     currentTrack,
     trackIdentity,
     isPlaying,
+    isDjHolding,
+    isShuffled,
     volume,
     setVolume,
-    setIsPlaying,
+    setDjHoldPlayback,
     playNext,
+    selectQueueIndex,
     seekToMs,
     repeatMode,
     queueMeta,
@@ -594,12 +600,40 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     [queueMeta, currentTrack]
   );
 
+  // Which track follows? Decided once per outgoing track so the intro and the real next track always match
+  const nextPickRef = useRef({ forTrackId: "", index: -1 });
+  const pickNext = (s) => {
+    const tracks = Array.isArray(s.queueMeta?.tracks) ? s.queueMeta.tracks : [];
+    if (!tracks.length) return { nextTrack: null, nextIndex: -1 };
+    const curIdx = tracks.findIndex(
+      (t) =>
+        t.status === "current" ||
+        (t.trackKey && s.currentTrack?.trackKey && t.trackKey === s.currentTrack.trackKey)
+    );
+    let idx = -1;
+    if (s.isShuffled && tracks.length > 1) {
+      const saved = nextPickRef.current;
+      if (saved.forTrackId === s.trackIdentity && saved.index >= 0 && saved.index < tracks.length) {
+        idx = saved.index;
+      } else {
+        const candidates = tracks.map((_, i) => i).filter((i) => i !== curIdx);
+        idx = candidates[Math.floor(Math.random() * candidates.length)];
+        nextPickRef.current = { forTrackId: s.trackIdentity, index: idx };
+      }
+    } else if (curIdx >= 0 && curIdx + 1 < tracks.length) {
+      idx = curIdx + 1;
+    } else if (s.repeatMode === "context" && tracks.length > 1) {
+      idx = 0; // end of playlist, repeat-all: wraps to the top
+    }
+    return { nextTrack: idx >= 0 ? tracks[idx] : null, nextIndex: idx };
+  };
+
   // What kind of bridge applies to the track that is playing right now
   const buildPlan = useCallback(() => {
     const s = L.current;
     if (!s.currentTrack || s.repeatMode === "track") return null; // repeat-one: no bridge
     const mode = resolveEffectiveTiming(getSavedDjConfig().commentaryTiming, s.trackIdentity);
-    const nextTrack = findNextTrack(s.queueMeta, s.currentTrack);
+    const { nextTrack, nextIndex } = pickNext(s);
     const wantsOutro = mode !== "Beginning of Track";
     const wantsIntro = mode !== "End of Track" && !!nextTrack;
     if (!wantsOutro && !wantsIntro) return null;
@@ -609,6 +643,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
     return {
       trackId: s.trackIdentity,
       nextTrack,
+      nextIndex,
       hasNext: !!nextTrack || s.repeatMode !== "off",
       personaLabel: persona.label,
       outro: wantsOutro ? () => loadSegment("outro", outgoing, nextTrack, persona) : null,
@@ -624,8 +659,10 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       getUserVolume: () => userVolumeRef.current,
       getBedLevel: () => computeBedLevel(userVolumeRef.current),
       setVolume: (v) => L.current.setVolume(v),
-      setPlaying: (p) => L.current.setIsPlaying(p),
-      playNext: () => L.current.playNext(),
+      hold: () => L.current.setDjHoldPlayback(true),
+      release: () => L.current.setDjHoldPlayback(false),
+      advance: (plan) =>
+        plan.nextIndex >= 0 ? L.current.selectQueueIndex(plan.nextIndex) : L.current.playNext(),
       restartCurrent: () => L.current.seekToMs(0),
       getRemainingMs: () => remainingFromClock(clockRef.current),
       speak: (text) => {
@@ -699,7 +736,7 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
   const dumpCommentaryAndSilence = useCallback(
     (showSkipNotice = true) => {
       sessionGenerationRef.current += 1;
-      engineRef.current.abort({ restoreVolume: true, resume: true });
+      engineRef.current.abort({ restoreVolume: true, resume: false });
       abortAllFetches();
       stopSpeech();
       if (manualDuckRef.current) {
@@ -835,9 +872,9 @@ export default function SoundBooth({ isOpen, onClose, onOpenControlRoom }) {
       const st = engine.getState();
 
       if (st.active) {
-        // The listener pressed play while the DJ was talking: they want the music back
-        if (st.paused && !st.advanced && s.isPlaying && performance.now() - st.pausedAt > 2000) {
-          engine.abort({ restoreVolume: true, resume: true });
+        // The hold got released by someone else (listener pressed play / skipped): they want the music back
+        if (st.paused && !st.advanced && !s.isDjHolding && performance.now() - st.pausedAt > 1500) {
+          engine.abort({ restoreVolume: true, resume: false });
         }
         return;
       }
